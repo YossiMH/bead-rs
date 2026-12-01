@@ -69,8 +69,9 @@ fn scan_with_source(
             offset = capture.get(0).unwrap().end();
             let name = capture.name("name").unwrap();
             let start = capture.get(0).unwrap().start();
-            if start > 0 && field.text.as_bytes()[start - 1].is_ascii_alphanumeric()
-                || start > 0 && b"_.-".contains(&field.text.as_bytes()[start - 1])
+            if start > 0
+                && (field.text.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    || b"_.-".contains(&field.text.as_bytes()[start - 1]))
             {
                 continue;
             }
