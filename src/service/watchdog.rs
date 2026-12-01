@@ -13,7 +13,7 @@
 use crate::error::{Error, Result};
 use crate::model::BaseStatus;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -110,41 +110,25 @@ fn parse_duration(s: &str) -> Result<Duration> {
 ///
 /// The watchdog now only detects stale claims by their lease state, not by
 /// searching the process table for matching names.
-fn claim_has_expired_lease(conn: &Connection, issue_id: &str, assignee: &str) -> bool {
-    use rusqlite::params;
-
-    // Check if this issue has any lease rows at all
-    let has_lease_row: i64 = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM leases WHERE issue_id = ?1)",
-            params![issue_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-
-    if has_lease_row == 0 {
-        // Non-leased claims have no lease-based fence to enforce
-        return false;
-    }
-
-    // For leased claims, check if a valid active lease exists for this assignee
+fn claim_has_expired_lease(conn: &Connection, issue_id: &str, assignee: &str) -> Result<bool> {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
-    conn.query_row(
+    // Lease history survives release. Only a row belonging to the issue's
+    // current epoch and assignee can authorize recovery of its current claim.
+    let expired: i64 = conn.query_row(
         "SELECT EXISTS(
-                 SELECT 1
-                 FROM leases
-                 WHERE issue_id = ?1
-                   AND assignee = ?2
-                   AND expires_at > ?3
-             )",
-        params![issue_id, assignee, now],
-        |row| row.get::<_, i64>(0),
-    )
-    .unwrap_or(0)
-        == 0
+             SELECT 1
+             FROM leases lease
+             JOIN issues issue ON issue.id = lease.issue_id
+                 AND issue.claim_epoch = lease.fencing_token
+                 AND issue.assignee = lease.assignee
+             WHERE issue.id = ?1 AND issue.assignee = ?2
+                 AND lease.expires_at <= ?3
+         )",
+        rusqlite::params![issue_id, assignee, now],
+        |row| row.get(0),
+    )?;
+    Ok(expired != 0)
 }
-
 /// Log a watchdog action to the releases log
 fn log_action(log_path: &PathBuf, action: &ReleasedBead) -> Result<()> {
     let json = serde_json::to_string(action)
@@ -165,7 +149,7 @@ fn log_action(log_path: &PathBuf, action: &ReleasedBead) -> Result<()> {
 /// Get all in_progress beads
 fn get_in_progress_beads(conn: &Connection) -> Result<Vec<IssueRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, assignee, updated_at
+        "SELECT id, assignee, updated_at, revision
          FROM issues
          WHERE base_status = ?",
     )?;
@@ -176,6 +160,7 @@ fn get_in_progress_beads(conn: &Connection) -> Result<Vec<IssueRow>> {
                 id: row.get(0)?,
                 assignee: row.get(1)?,
                 updated_at: row.get(2)?,
+                revision: row.get(3)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -190,6 +175,7 @@ struct IssueRow {
     id: String,
     assignee: Option<String>,
     updated_at: String,
+    revision: i64,
 }
 
 /// Run watchdog scan
@@ -229,10 +215,23 @@ pub fn run_watchdog(conn: &Connection, config: WatchdogConfig) -> Result<Watchdo
                 hours_since_update,
                 updated_at: issue.updated_at.clone(),
             };
+            // Wait for any in-flight renewal before deciding expiry, then
+            // hold the write lock through recovery of that same claim.
+            let mut tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let current_revision = tx
+                .query_row(
+                    "SELECT revision FROM issues WHERE id = ?1",
+                    [&issue.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if current_revision != Some(issue.revision) {
+                continue;
+            }
             result.stale_beads.push(stale_bead.clone());
 
             // Check if the claim has an expired lease (store-native fencing)
-            let lease_expired = claim_has_expired_lease(conn, &issue.id, &assignee);
+            let lease_expired = claim_has_expired_lease(&tx, &issue.id, &assignee)?;
 
             if lease_expired || config.force {
                 // Lease expired or force mode - release the bead
@@ -242,10 +241,9 @@ pub fn run_watchdog(conn: &Connection, config: WatchdogConfig) -> Result<Watchdo
                     // credential, so the release rides the audited
                     // --override-claim path (distinct `claim_override` event)
                     // instead of bypassing the fence.
-                    match crate::service::lifecycle::release_issue_with_override(
-                        conn,
+                    match crate::service::lifecycle::release_issue_in_tx(
+                        &mut tx,
                         &issue.id,
-                        None,
                         None,
                         Some(if lease_expired {
                             format!(
@@ -257,6 +255,7 @@ pub fn run_watchdog(conn: &Connection, config: WatchdogConfig) -> Result<Watchdo
                         .as_deref(),
                     ) {
                         Ok(_) => {
+                            tx.commit()?;
                             let released = ReleasedBead {
                                 id: issue.id.clone(),
                                 assignee: assignee.clone(),
@@ -315,4 +314,43 @@ pub fn config_from_options(
         force,
         log_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_leases_do_not_decide_current_claim_expiry() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::migrations::apply_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO issues (id, title, priority, base_status, assignee, created_at, updated_at, claim_epoch)
+             VALUES ('watchdog-unit', 'Current claim', 2, 'in_progress', 'worker', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 2)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO leases (issue_id, assignee, fencing_token, expires_at, created_at)
+             VALUES ('watchdog-unit', 'worker', 1, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !claim_has_expired_lease(&conn, "watchdog-unit", "worker").unwrap(),
+            "a current untimed claim has no expired lease"
+        );
+
+        conn.execute("UPDATE leases SET expires_at = '2999-01-01T00:00:00Z'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO leases (issue_id, assignee, fencing_token, expires_at, created_at)
+             VALUES ('watchdog-unit', 'worker', 2, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            claim_has_expired_lease(&conn, "watchdog-unit", "worker").unwrap(),
+            "a historical live lease cannot protect the current expired lease"
+        );
+    }
 }

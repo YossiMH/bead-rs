@@ -2841,3 +2841,11 @@ The [independent completion reconciliation](https://github.com/YossiMH/bead-me-u
 has SHA-256 `39e7b4313f263a5a126967ad394e792a24a95a1fa417a8d3fb07cde1a1089f39`.
 Recovery bytes, failed-attempt records and published evidence remain subject
 to the exact retention inventory linked above.
+
+### 2026-12-01 watchdog current-claim recovery
+
+The watchdog now matches lease expiry to the current issue claim epoch and assignee. Historical expired rows cannot release a later untimed holder, and historical live rows cannot hide an expired current lease. Expiry query errors propagate instead of authorizing recovery. Recovery checks the scanned revision and holds one IMMEDIATE transaction across expiry validation and the existing audited release, preventing an in-flight renewal with an unchanged revision from being released after it commits.
+
+Permanent failing-first coverage includes an in-memory migrated SQLite unit test and real disposable-store service/CLI tests. Historical-lease regressions failed before the fix. The real renewal concurrency test failed before transaction correction and passes after it. Final watchdog suite: 7 passed. Claim-epoch suite: 15 passed. Independent single-review result: PASS after the reproduced renewal finding was corrected; the reviewer's real executable reproduction also preserves the renewed holder.
+
+`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` passed. `cargo test` reports 377 passed and five Windows path-expectation failures in unchanged git_stage/sqlite tests. A separate git-archive extraction of base commit 2e68ac2f reproduces the identical five failures (376 passed), confirming those failures predate this change. The unchanged r002_leased_claims helper also fails before behavior on Windows because it hardcodes a binary name without the executable suffix. No test was weakened or skipped, and no existing task store was mutated. These repository-wide Windows test limitations remain open; this entry does not claim full-suite success. A pinned archive build and serialized local installation follow this source commit.
