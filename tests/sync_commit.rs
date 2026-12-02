@@ -18,6 +18,7 @@
 
 use assert_cmd::Command;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::process::Output;
@@ -338,6 +339,40 @@ fn commit_removes_retired_set_objects_across_multiple_publications() {
         ["unrelated"]
     );
     assert_eq!(status(workspace)["ready_to_commit"], true);
+}
+
+#[test]
+fn commit_retires_the_tail_selected_by_a_legacy_set_manifest() {
+    let dir = repo_with_current_checkpoint("slegacy");
+    let workspace = dir.path();
+    let base = workspace.join(".beads/checkpoint");
+    let pointer_file = base.join("current.json");
+    let mut pointer: Value = serde_json::from_slice(&fs::read(&pointer_file).unwrap()).unwrap();
+    let manifest_file = base.join(pointer["active_root"]["path"].as_str().unwrap());
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_file).unwrap()).unwrap();
+    let legacy = "set/tail.jsonl";
+    fs::copy(
+        base.join(manifest["tail"]["path"].as_str().unwrap()),
+        base.join(legacy),
+    )
+    .unwrap();
+    manifest["tail"]["path"] = legacy.into();
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    pointer["active_root"]["sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
+    fs::write(&manifest_file, bytes).unwrap();
+    fs::write(&pointer_file, serde_json::to_vec_pretty(&pointer).unwrap()).unwrap();
+    // Record the old writer's checkpoint before resuming normal publications.
+    git_ok(workspace, &["add", ".beads/checkpoint"]);
+    git_ok(workspace, &["commit", "-qm", "legacy tail generation"]);
+    for title in ["new tail", "retire legacy tail"] {
+        create_issue(workspace, title);
+    }
+    assert!(!base.join(legacy).exists());
+    run(workspace, &["sync", "commit"]);
+    let tree = changed_files(workspace, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(!tree
+        .iter()
+        .any(|path| path == ".beads/checkpoint/set/tail.jsonl"));
 }
 
 #[cfg(unix)]

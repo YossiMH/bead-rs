@@ -52,6 +52,7 @@
 //! The mechanism is shelling out to `git`, per ADR-013's settled choice,
 //! with fsmonitor and the untracked cache disabled for every invocation.
 
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -570,14 +571,120 @@ fn pending_removals(
     let mut args = vec!["ls-tree".into(), "-z".into(), "HEAD".into(), "--".into()];
     args.extend(removed);
     let tree = run_git(program, checkpoint_dir, &args)?;
-    Ok(String::from_utf8_lossy(&tree)
-        .split('\0')
-        .filter_map(|entry| entry.split_once('\t'))
-        .filter(|(header, _)| {
-            header.starts_with("100644 blob ") || header.starts_with("100755 blob ")
-        })
-        .map(|(_, path)| path.to_owned())
-        .collect())
+    let mut owned = Vec::new();
+    for entry in tree.split(|byte| *byte == 0) {
+        let Some((header, path)) = std::str::from_utf8(entry)
+            .ok()
+            .and_then(|entry| entry.split_once('\t'))
+        else {
+            continue;
+        };
+        let Some(blob) = header
+            .strip_prefix("100644 blob ")
+            .or_else(|| header.strip_prefix("100755 blob "))
+        else {
+            continue;
+        };
+        if verified.deleted.contains(path)
+            || is_retired_set_blob(program, checkpoint_dir, path, blob)?
+        {
+            owned.push(path.to_owned());
+        }
+    }
+    Ok(owned)
+}
+
+/// Check immutable names against the bytes Git tracks. Manifests and the
+/// legacy mutable tail instead get their identity from the pointer pair in
+/// the commit that last wrote them.
+fn is_retired_set_blob(
+    program: &str,
+    checkpoint_dir: &Path,
+    path: &str,
+    blob: &str,
+) -> Result<bool> {
+    let bytes = run_git(
+        program,
+        checkpoint_dir,
+        &["cat-file".into(), "blob".into(), blob.into()],
+    )?;
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    if path != "set/tail.jsonl" && !path.starts_with("set/manifest-") {
+        return Ok(
+            Path::new(path).file_stem().and_then(|stem| stem.to_str()) == Some(digest.as_str())
+        );
+    }
+    let revision = run_git(
+        program,
+        checkpoint_dir,
+        &[
+            "log".into(),
+            "-1".into(),
+            "--format=%H".into(),
+            "--".into(),
+            path.into(),
+        ],
+    )?;
+    let revision = String::from_utf8_lossy(&revision);
+    let revision = revision.trim_end();
+    if revision.is_empty() {
+        return Ok(false);
+    }
+    let pointers = run_git(
+        program,
+        checkpoint_dir,
+        &[
+            "ls-tree".into(),
+            "--name-only".into(),
+            revision.into(),
+            "--".into(),
+            "current.json".into(),
+            "previous.json".into(),
+        ],
+    )?;
+    for name in String::from_utf8_lossy(&pointers).lines() {
+        let read = |path: &str| {
+            run_git(
+                program,
+                checkpoint_dir,
+                &[
+                    "cat-file".into(),
+                    "blob".into(),
+                    format!("{revision}:./{path}"),
+                ],
+            )
+        };
+        let Ok(pointer) = serde_json::from_slice::<serde_json::Value>(&read(name)?) else {
+            continue;
+        };
+        if pointer["mode"] != "set-v2" {
+            continue;
+        }
+        let root = &pointer["active_root"];
+        if root["path"] == path && root["sha256"] == digest {
+            return Ok(true);
+        }
+        if path == "set/tail.jsonl" {
+            let Some(manifest_path) = root["path"]
+                .as_str()
+                .filter(|path| path.starts_with("set/manifest-") && is_structural_object(path))
+            else {
+                continue;
+            };
+            let data = read(manifest_path)?;
+            if root["sha256"] != format!("{:x}", Sha256::digest(&data)) {
+                continue;
+            }
+            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&data) else {
+                continue;
+            };
+            let tail = &manifest["tail"];
+            if tail["path"] == path && tail["sha256"] == digest {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The commit message: `--message` when given (nonempty after trimming),
