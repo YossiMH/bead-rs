@@ -278,6 +278,28 @@ fn commit_carries_exactly_the_verified_fileset_and_nothing_else() {
 }
 
 #[test]
+fn commit_carries_oversize_records_selected_only_by_the_previous_pointer() {
+    let dir = repo_with_current_checkpoint("srec");
+    let workspace = dir.path();
+    let issues: Value = serde_json::from_slice(&run(workspace, &["list", "--json"]).stdout).unwrap();
+    let id = issues[0]["id"].as_str().unwrap();
+    let notes = "checkpoint notes ".repeat(5000);
+    run(workspace, &["update", id, "--notes", &notes]);
+    let records = fs::read_dir(workspace.join(".beads/checkpoint/set/rec"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert!(!records.is_empty());
+
+    run(workspace, &["update", id, "--notes", "short notes"]);
+    run(workspace, &["sync", "commit"]);
+    for name in records {
+        let path = format!(".beads/checkpoint/set/rec/{}", name.to_str().unwrap());
+        git_ok(workspace, &["cat-file", "-e", &format!("HEAD:{path}")]);
+    }
+}
+
+#[test]
 fn commit_stages_a_fresh_untracked_object_when_auto_stage_is_off() {
     let dir = repo_with_current_checkpoint("ufresh");
     let workspace = dir.path();
