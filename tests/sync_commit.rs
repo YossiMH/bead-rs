@@ -305,6 +305,42 @@ fn commit_carries_oversize_records_selected_only_by_the_previous_pointer() {
 }
 
 #[test]
+fn commit_removes_retired_set_objects_across_multiple_publications() {
+    let dir = repo_with_current_checkpoint("sret");
+    let workspace = dir.path();
+    run(workspace, &["sync", "commit"]);
+    let initial_tree = changed_files(workspace, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    for title in ["second generation", "third generation"] {
+        create_issue(workspace, title);
+    }
+    let retired = initial_tree
+        .into_iter()
+        .filter(|path| !workspace.join(path).exists())
+        .collect::<Vec<_>>();
+    assert!(!retired.is_empty());
+    fs::write(workspace.join("unrelated"), "still staged").unwrap();
+    git_ok(workspace, &["add", "unrelated"]);
+    let dry = run(workspace, &["sync", "commit", "--dry-run"]);
+    let report = String::from_utf8(dry.stdout).unwrap();
+    for path in &retired {
+        assert!(report.contains(path), "dry run missed retired {path}");
+    }
+    run(workspace, &["sync", "commit"]);
+    let committed = changed_files(workspace, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    for path in &retired {
+        assert!(
+            !committed.contains(path),
+            "retired path still in HEAD: {path}"
+        );
+    }
+    assert_eq!(
+        changed_files(workspace, &["diff", "--cached", "--name-only"]),
+        ["unrelated"]
+    );
+    assert_eq!(status(workspace)["ready_to_commit"], true);
+}
+
+#[test]
 fn commit_stages_a_fresh_untracked_object_when_auto_stage_is_off() {
     let dir = repo_with_current_checkpoint("ufresh");
     let workspace = dir.path();
