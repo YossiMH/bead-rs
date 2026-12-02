@@ -3781,33 +3781,12 @@ fn process_checkpoint_file(
                     line_num
                 )
             })?;
-            let ref_path = record.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
-                anyhow!(
-                    "{} line {}: oversize reference missing path",
-                    artifact_path.display(),
-                    line_num
-                )
-            })?;
-            let ref_sha = record
-                .get("sha256")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "{} line {}: oversize reference missing sha256",
-                        artifact_path.display(),
-                        line_num
-                    )
-                })?;
-            let ref_len = record.get("byte_length").and_then(|v| v.as_u64());
-            let bytes = super::checkpoint::set_v2::read_verified_set_artifact(
-                base, ref_path, ref_sha, ref_len,
-            )
-            .map_err(|e| {
+            let (_, bytes) = set_v2::read_oversize_payload(base, &record).map_err(|error| {
                 anyhow!(
                     "{} line {}: oversize reference unusable: {}",
                     artifact_path.display(),
                     line_num,
-                    e
+                    error
                 )
             })?;
             hasher.update(&bytes);
@@ -9871,14 +9850,14 @@ pub(crate) fn read_pointer_referenced_files(pointer_path: &Path) -> Result<HashS
         if pointer.get("mode").and_then(|v| v.as_str()) == Some("set-v2") {
             if let Some(root) = pointer.get("active_root").and_then(|r| r.get("path")) {
                 if let Some(path_str) = root.as_str() {
-                    for file in set_v2::set_v2_structural_referenced_files(
-                        pointer_path
-                            .parent()
-                            .unwrap_or_else(|| std::path::Path::new(".")),
+                    let digest = pointer["active_root"]["sha256"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("set-v2 pointer missing active_root sha256"))?;
+                    files.extend(set_v2::set_v2_structural_referenced_files(
+                        pointer_path.parent().unwrap_or_else(|| Path::new(".")),
                         path_str,
-                    ) {
-                        files.insert(file);
-                    }
+                        digest,
+                    )?);
                 }
             }
         }

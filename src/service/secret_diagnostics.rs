@@ -1211,35 +1211,18 @@ fn scan_set_v2_manifest(
     reports: &mut Vec<ScanReport>,
 ) -> Result<()> {
     let manifest = read_json(manifest_path, "checkpoint set manifest")?;
-    for key in ["shards", "segments"] {
-        if let Some(rows) = manifest.get(key).and_then(Value::as_array) {
-            for row in rows {
-                let path = row
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| Error::integrity("checkpoint set manifest row has no path"))?;
-                scan_jsonl(
-                    &confined_path(checkpoint_dir, path)?,
-                    generation,
-                    Some(path),
-                    config,
-                    reports,
-                )?;
-            }
-        }
-    }
-    if let Some(path) = manifest
-        .get("tail")
-        .and_then(|tail| tail.get("path"))
-        .and_then(Value::as_str)
-    {
-        scan_jsonl(
-            &confined_path(checkpoint_dir, path)?,
-            generation,
-            Some(path),
-            config,
-            reports,
-        )?;
+    for row in super::checkpoint::set_v2::corpus_rows(&manifest) {
+        let shard = row["path"].as_str();
+        super::checkpoint::set_v2::visit_set_records(checkpoint_dir, row, |index, record, _| {
+            scan_json_value(
+                config,
+                &checkpoint_record_selector(generation, shard, index),
+                "record",
+                record,
+                reports,
+            );
+        })
+        .map_err(|error| Error::integrity(format!("incomplete checkpoint set scan: {error}")))?;
     }
     Ok(())
 }

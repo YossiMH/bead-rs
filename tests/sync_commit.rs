@@ -281,10 +281,15 @@ fn commit_carries_exactly_the_verified_fileset_and_nothing_else() {
 fn commit_carries_oversize_records_selected_only_by_the_previous_pointer() {
     let dir = repo_with_current_checkpoint("srec");
     let workspace = dir.path();
-    let issues: Value = serde_json::from_slice(&run(workspace, &["list", "--json"]).stdout).unwrap();
+    let issues: Value =
+        serde_json::from_slice(&run(workspace, &["list", "--json"]).stdout).unwrap();
     let id = issues[0]["id"].as_str().unwrap();
     let notes = "checkpoint notes ".repeat(5000);
-    run(workspace, &["update", id, "--notes", &notes]);
+    fs::write(workspace.join("large-notes.txt"), notes).unwrap();
+    run(
+        workspace,
+        &["update", id, "--notes-file", "large-notes.txt"],
+    );
     let records = fs::read_dir(workspace.join(".beads/checkpoint/set/rec"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

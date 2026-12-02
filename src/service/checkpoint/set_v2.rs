@@ -767,45 +767,92 @@ pub(super) fn publish_set_v2_checkpoint(
     })
 }
 
-/// Every checkpoint-relative file a set-v2 pointer's generation selects:
-/// the manifest itself plus every artifact row it tabulates (spec 7.3).
-/// Best effort, matching the pointer readers' degrade-safely rule.
+/// Manifest rows that can contain record references, in restore order.
+pub(crate) fn corpus_rows(
+    manifest: &serde_json::Value,
+) -> impl Iterator<Item = &serde_json::Value> {
+    ["shards", "segments"]
+        .into_iter()
+        .filter_map(|key| manifest.get(key)?.as_array())
+        .flatten()
+        .chain(manifest.get("tail").filter(|tail| !tail.is_null()))
+}
+
+/// Visit each record in an authenticated shard, segment, or tail. A reference
+/// selects exactly one content-addressed payload under set/rec/ (spec 6.3).
+pub(crate) fn visit_set_records<'a>(
+    base: &Path,
+    row: &'a serde_json::Value,
+    mut visit: impl FnMut(usize, &serde_json::Value, Option<&str>),
+) -> Result<&'a str> {
+    let path = row["path"]
+        .as_str()
+        .ok_or_else(|| anyhow!("set-v2 artifact row missing path"))?;
+    let digest = row["sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow!("set-v2 artifact row missing sha256"))?;
+    let bytes = read_verified_set_artifact(base, path, digest, row["byte_length"].as_u64())?;
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let record: serde_json::Value = serde_json::from_slice(line)?;
+        if record["ref"].as_bool() == Some(true) {
+            let (path, bytes) = read_oversize_payload(base, &record)?;
+            let payload: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if payload["ref"].as_bool() == Some(true) {
+                bail!("nested set-v2 oversize reference in {path}");
+            }
+            visit(index, &payload, Some(path));
+        } else {
+            visit(index, &record, None);
+        }
+    }
+    Ok(path)
+}
+
+/// Resolve a single reference after checking its canonical name, digest, and length.
+pub(super) fn read_oversize_payload<'a>(
+    base: &Path,
+    reference: &'a serde_json::Value,
+) -> Result<(&'a str, Vec<u8>)> {
+    let digest = reference["sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow!("oversize reference missing sha256"))?;
+    super::validate_sha256(digest, "oversize reference")?;
+    let path = reference["path"]
+        .as_str()
+        .ok_or_else(|| anyhow!("oversize reference missing path"))?;
+    if path != format!("set/rec/{digest}.jsonl") {
+        bail!("oversize reference does not name its content-addressed record");
+    }
+    let len = reference["byte_length"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("oversize reference missing byte_length"))?;
+    Ok((
+        path,
+        read_verified_set_artifact(base, path, digest, Some(len))?,
+    ))
+}
+
+/// The manifest, its direct artifacts, and their selected oversized records.
 pub(super) fn set_v2_structural_referenced_files(
     checkpoint_dir: &Path,
     manifest_rel: &str,
-) -> Vec<String> {
-    let mut files = vec![manifest_rel.to_string()];
-    let Ok(data) = std::fs::read_to_string(checkpoint_dir.join(manifest_rel)) else {
-        return files;
-    };
-    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&data) else {
-        return files;
-    };
-    if let Some(shards) = manifest.get("shards").and_then(|v| v.as_array()) {
-        files.extend(
-            shards
-                .iter()
-                .filter_map(|row| row.get("path").and_then(|v| v.as_str()))
-                .map(str::to_string),
-        );
+    manifest_sha: &str,
+) -> Result<Vec<String>> {
+    let data = read_verified_set_artifact(checkpoint_dir, manifest_rel, manifest_sha, None)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&data)?;
+    let mut files = vec![manifest_rel.to_owned()];
+    for row in corpus_rows(&manifest) {
+        let artifact = visit_set_records(checkpoint_dir, row, |_, _, record_path| {
+            if let Some(path) = record_path {
+                files.push(path.to_owned());
+            }
+        })?;
+        files.push(artifact.to_owned());
     }
-    if let Some(segments) = manifest.get("segments").and_then(|v| v.as_array()) {
-        files.extend(
-            segments
-                .iter()
-                .filter_map(|row| row.get("path").and_then(|v| v.as_str()))
-                .map(str::to_string),
-        );
-    }
-    if let Some(path) = manifest
-        .get("tail")
-        .filter(|v| !v.is_null())
-        .and_then(|t| t.get("path"))
-        .and_then(|v| v.as_str())
-    {
-        files.push(path.to_string());
-    }
-    files
+    Ok(files)
 }
 
 /// Whether a checkpoint-relative path may be reaped by structural retention
@@ -867,7 +914,18 @@ pub(super) fn read_verified_set_artifact(
     if !is_set_v2_artifact_path(rel) {
         bail!("set-v2 artifact path is invalid: {}", rel);
     }
-    let data = std::fs::read(checkpoint_dir.join(rel))
+    let mut path = checkpoint_dir.to_path_buf();
+    for component in Path::new(rel).components() {
+        path.push(component);
+        if std::fs::symlink_metadata(&path)
+            .map_err(|error| anyhow!("failed to inspect set-v2 artifact {rel}: {error}"))?
+            .file_type()
+            .is_symlink()
+        {
+            bail!("set-v2 artifact path contains a symlink: {rel}");
+        }
+    }
+    let data = std::fs::read(path)
         .map_err(|e| anyhow!("failed to read set-v2 artifact {}: {}", rel, e))?;
     if let Some(len) = expected_len {
         if data.len() as u64 != len {
