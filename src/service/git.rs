@@ -229,7 +229,7 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
 /// quoted). Rename and copy records carry the original path as one extra
 /// NUL-separated field, which is consumed and discarded -- the destination
 /// path is the one whose reachability matters.
-fn parse_porcelain_z(raw: &[u8]) -> Vec<(u8, u8, String)> {
+pub(super) fn parse_porcelain_z(raw: &[u8]) -> Vec<(u8, u8, String)> {
     let fields: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
     let mut entries = Vec::new();
     let mut idx = 0;

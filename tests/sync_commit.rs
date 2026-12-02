@@ -340,6 +340,36 @@ fn commit_removes_retired_set_objects_across_multiple_publications() {
     assert_eq!(status(workspace)["ready_to_commit"], true);
 }
 
+#[cfg(unix)]
+#[test]
+fn commit_preserves_other_deletions_in_the_set_directory() {
+    let dir = repo_with_current_checkpoint("sowned");
+    let workspace = dir.path();
+    run(workspace, &["sync", "commit"]);
+    let shard = format!(".beads/checkpoint/set/shard/{}.jsonl", "1".repeat(64));
+    let link = format!(".beads/checkpoint/set/shard/{}.jsonl", "2".repeat(64));
+    fs::write(workspace.join(&shard), "user file").unwrap();
+    std::os::unix::fs::symlink("user target", workspace.join(&link)).unwrap();
+    git_ok(workspace, &["add", "--", &shard, &link]);
+    git_ok(
+        workspace,
+        &["commit", "-qm", "user files", "--", &shard, &link],
+    );
+
+    fs::write(workspace.join(&shard), "staged revision").unwrap();
+    git_ok(workspace, &["add", "--", &shard]);
+    fs::remove_file(workspace.join(&shard)).unwrap();
+    fs::remove_file(workspace.join(&link)).unwrap();
+    let before = head(workspace);
+    run(workspace, &["sync", "commit"]);
+    assert_eq!(head(workspace), before);
+    assert_eq!(
+        changed_files(workspace, &["show", &format!(":{shard}")]),
+        ["staged revision"]
+    );
+    git_ok(workspace, &["cat-file", "-e", &format!("HEAD:{link}")]);
+}
+
 #[test]
 fn commit_stages_a_fresh_untracked_object_when_auto_stage_is_off() {
     let dir = repo_with_current_checkpoint("ufresh");

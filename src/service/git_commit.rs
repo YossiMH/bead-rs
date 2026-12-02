@@ -185,20 +185,15 @@ fn commit_with(
 
     let message = resolve_message(message, report.generation_id.as_deref())?;
 
+    let checkpoint_rel = checkpoint_dir
+        .strip_prefix(workspace_root)
+        .map_err(|_| Error::integrity("checkpoint directory is outside the workspace"))?;
+    let to_workspace_relative =
+        |path: &String| checkpoint_rel.join(path).to_string_lossy().into_owned();
+    let deleted = pending_removals(program, &checkpoint_dir, &verified)?;
+    let removed: Vec<_> = deleted.iter().map(to_workspace_relative).collect();
+
     if dry_run {
-        // The same workspace-root-relative mapping the staging module
-        // applies: the probe and the report both need it, and a
-        // checkpoint-relative pathspec would silently match nothing.
-        let checkpoint_rel = checkpoint_dir.strip_prefix(workspace_root).map_err(|_| {
-            Error::integrity(format!(
-                "checkpoint directory {} is not inside workspace {}",
-                checkpoint_dir.display(),
-                workspace_root.display()
-            ))
-        })?;
-        let to_workspace_relative =
-            |path: &String| checkpoint_rel.join(path).to_string_lossy().into_owned();
-        let removed = tracked_deletions(program, workspace_root, &verified.deleted);
         let mut pathspec: Vec<String> =
             verified.present.iter().map(to_workspace_relative).collect();
         pathspec.extend(removed.iter().cloned());
@@ -226,8 +221,7 @@ fn commit_with(
     // committing without the verified set staged is precisely the damage
     // this command exists to prevent.
     let present: Vec<String> = verified.present.iter().cloned().collect();
-    let deleted: Vec<String> = verified.deleted.iter().cloned().collect();
-    let staged_pathspecs = git_stage::stage_published_checkpoint_holding(
+    let mut staged_pathspecs = git_stage::stage_published_checkpoint_holding(
         &publication_lock,
         workspace_root,
         &checkpoint_dir,
@@ -241,6 +235,12 @@ fn commit_with(
             reason
         ))
     })?;
+
+    // Auto-staging may already have removed a retired object from the
+    // index. It still needs a pathspec to remove it from HEAD.
+    staged_pathspecs.extend(removed.iter().cloned());
+    staged_pathspecs.sort();
+    staged_pathspecs.dedup();
 
     // Idempotent short-circuit: after staging, index == worktree for every
     // verified path, so an empty index-vs-HEAD delta over exactly the
@@ -264,7 +264,6 @@ fn commit_with(
     // worker's index on a shared checkout out of this history. The report
     // splits the pathspec the same way the staging plan did, so additions
     // and tombstone removals read separately.
-    let removed = tracked_deletions(program, workspace_root, &verified.deleted);
     let staged = staged_pathspecs
         .iter()
         .filter(|path| !removed.contains(path))
@@ -492,37 +491,93 @@ fn pending_against_head(program: &str, workspace_root: &Path, pathspec: &[String
         .any(|entry| !entry.is_empty()))
 }
 
-/// Which of `candidates` Git tracks -- only a tracked path can stage as a
-/// removal, the same filter [`git_stage`] applies before its `git add`.
-fn tracked_deletions(
-    program: &str,
-    workspace_root: &Path,
-    candidates: &BTreeSet<String>,
-) -> Vec<String> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    let raw = match run_git(
-        program,
-        workspace_root,
-        std::iter::once("ls-files".to_string())
-            .chain(std::iter::once("-z".to_string()))
-            .chain(std::iter::once("--".to_string()))
-            .chain(candidates.iter().cloned())
-            .collect::<Vec<_>>()
-            .as_slice(),
-    ) {
-        Ok(raw) => raw,
-        // A dry-run report must not fabricate removals it could not
-        // verify; the real path re-derives this through `git_stage`, which
-        // surfaces the failure properly.
-        Err(_) => return Vec::new(),
+/// Native set-v2 names reserved for structural retention (spec 6–7).
+fn is_structural_object(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("set/") else {
+        return false;
     };
-    String::from_utf8_lossy(&raw)
+    if name == "tail.jsonl" {
+        return true;
+    }
+    let (digest, length) = match name.split_once('/') {
+        Some(("rec" | "seg" | "shard" | "tail", file)) => (file.strip_suffix(".jsonl"), 64),
+        None => (
+            name.strip_prefix("manifest-gen-")
+                .and_then(|name| name.strip_suffix(".json")),
+            32,
+        ),
+        _ => return false,
+    };
+    digest.is_some_and(|digest| {
+        digest.len() == length
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Include tracked objects reaped since the last commit, even when several
+/// publications have advanced past the Git generation. A staged modification
+/// with a deleted worktree copy still belongs to the owner of that staging.
+fn pending_removals(
+    program: &str,
+    checkpoint_dir: &Path,
+    verified: &VerifiedFileset,
+) -> Result<Vec<String>> {
+    let prefix = run_git(
+        program,
+        checkpoint_dir,
+        &["rev-parse".into(), "--show-prefix".into()],
+    )?;
+    let prefix = std::str::from_utf8(&prefix)
+        .map_err(|_| Error::integrity("non-UTF-8 checkpoint Git prefix"))?
+        .trim_end_matches('\n');
+    let raw = run_git(
+        program,
+        checkpoint_dir,
+        &[
+            "--no-optional-locks".into(),
+            "status".into(),
+            "--porcelain=v1".into(),
+            "-z".into(),
+            "--untracked-files=no".into(),
+            "--no-renames".into(),
+            "--".into(),
+            ".".into(),
+        ],
+    )?;
+    let mut removed = Vec::new();
+    for (index, worktree, repo_path) in git::parse_porcelain_z(&raw) {
+        if !matches!((index, worktree), (b' ', b'D') | (b'D', b' ')) {
+            continue;
+        }
+        let Some(path) = repo_path.strip_prefix(prefix) else {
+            continue;
+        };
+        if !verified.present.contains(path)
+            && (verified.deleted.contains(path) || is_structural_object(path))
+            && std::fs::symlink_metadata(checkpoint_dir.join(path))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            removed.push(path.to_owned());
+        }
+    }
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+    // Retention reaps regular files only. A user can track a symlink or
+    // submodule with the same basename, then delete it independently.
+    let mut args = vec!["ls-tree".into(), "-z".into(), "HEAD".into(), "--".into()];
+    args.extend(removed);
+    let tree = run_git(program, checkpoint_dir, &args)?;
+    Ok(String::from_utf8_lossy(&tree)
         .split('\0')
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_string)
-        .collect()
+        .filter_map(|entry| entry.split_once('\t'))
+        .filter(|(header, _)| {
+            header.starts_with("100644 blob ") || header.starts_with("100755 blob ")
+        })
+        .map(|(_, path)| path.to_owned())
+        .collect())
 }
 
 /// The commit message: `--message` when given (nonempty after trimming),
