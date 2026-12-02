@@ -1727,6 +1727,45 @@ mod tests {
     }
 
     #[test]
+    fn retained_set_scan_inspects_the_content_of_an_oversize_reference() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path();
+        let write_object = |kind: &str, value: &Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let path = format!("set/{kind}/{digest}.jsonl");
+            std::fs::create_dir_all(base.join("set").join(kind)).unwrap();
+            std::fs::write(base.join(&path), &bytes).unwrap();
+            serde_json::json!({"path": path, "sha256": digest, "byte_length": bytes.len()})
+        };
+        let payload = serde_json::json!({
+            "record_type": "issue",
+            "issue": {"id": "record-one", "description": fixture_access_key()}
+        });
+        let mut reference = write_object("rec", &payload);
+        reference["ref"] = true.into();
+        reference["record_type"] = "issue".into();
+        let shard = write_object("shard", &reference);
+        let manifest = serde_json::json!({"shards": [shard]});
+        let manifest_path = base.join("set/manifest-test.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let mut reports = Vec::new();
+        scan_set_v2_manifest(
+            &manifest_path,
+            base,
+            "previous",
+            &ScanConfig::new(Mode::Advisory),
+            &mut reports,
+        )
+        .unwrap();
+        let findings = ScanReport::merge(reports).findings;
+        assert!(findings
+            .iter()
+            .any(|finding| finding.field_path == "record.issue.description"));
+    }
+
+    #[test]
     fn identical_text_in_two_shards_yields_distinct_resolvable_findings() {
         let directory = tempfile::tempdir().unwrap();
         let checkpoint = directory.path();
