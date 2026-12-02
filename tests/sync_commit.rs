@@ -348,18 +348,21 @@ fn commit_preserves_other_deletions_in_the_set_directory() {
     run(workspace, &["sync", "commit"]);
     let shard = format!(".beads/checkpoint/set/shard/{}.jsonl", "1".repeat(64));
     let link = format!(".beads/checkpoint/set/shard/{}.jsonl", "2".repeat(64));
+    let plain = format!(".beads/checkpoint/set/shard/{}.jsonl", "3".repeat(64));
+    fs::write(workspace.join(&plain), "unrelated contents").unwrap();
     fs::write(workspace.join(&shard), "user file").unwrap();
     std::os::unix::fs::symlink("user target", workspace.join(&link)).unwrap();
-    git_ok(workspace, &["add", "--", &shard, &link]);
+    git_ok(workspace, &["add", "--", &shard, &link, &plain]);
     git_ok(
         workspace,
-        &["commit", "-qm", "user files", "--", &shard, &link],
+        &["commit", "-qm", "user files", "--", &shard, &link, &plain],
     );
 
     fs::write(workspace.join(&shard), "staged revision").unwrap();
     git_ok(workspace, &["add", "--", &shard]);
     fs::remove_file(workspace.join(&shard)).unwrap();
     fs::remove_file(workspace.join(&link)).unwrap();
+    fs::remove_file(workspace.join(&plain)).unwrap();
     let before = head(workspace);
     run(workspace, &["sync", "commit"]);
     assert_eq!(head(workspace), before);
