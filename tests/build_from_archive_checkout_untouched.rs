@@ -248,6 +248,20 @@ fn assert_shared_untouched(before: &SharedState, after: &SharedState) {
     );
 }
 
+#[cfg(windows)]
+fn git_shell_tool(name: &str) -> PathBuf {
+    let output = Command::new("git")
+        .args(["var", "GIT_SHELL_PATH"])
+        .output()
+        .expect("discover Git for Windows shell");
+    assert!(
+        output.status.success(),
+        "git var GIT_SHELL_PATH failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    PathBuf::from(String::from_utf8(output.stdout).unwrap().trim()).with_file_name(name)
+}
+
 /// The scratch dir the script says it created, for the outcome `marker`
 /// names. Asserting on this reported path -- instead of diffing all of
 /// `~/scratch` -- is what keeps the cleanup assertions meaningful on a box
@@ -267,15 +281,77 @@ fn reported_scratch_dir(log: &str, marker: &str) -> PathBuf {
         !path.is_empty(),
         "the script printed {marker:?} with no path: {line:?}"
     );
+    #[cfg(windows)]
+    {
+        let output = Command::new(git_shell_tool("cygpath.exe"))
+            .args(["-w", path])
+            .output()
+            .expect("translate Git for Windows scratch path");
+        assert!(
+            output.status.success(),
+            "cygpath failed for {path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    }
+    #[cfg(not(windows))]
     PathBuf::from(path)
 }
 
+#[cfg(windows)]
+#[test]
+fn msys_reported_scratch_directory_identifies_native_directory() {
+    let directory = tempfile::Builder::new()
+        .prefix("bead archive path-")
+        .tempdir()
+        .unwrap();
+    let output = Command::new(git_shell_tool("cygpath.exe"))
+        .arg("-u")
+        .arg(directory.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cygpath failed for {}: {}",
+        directory.path().display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = format!(
+        "{SCRATCH_RETAINED}{}",
+        String::from_utf8(output.stdout).unwrap().trim()
+    );
+    assert_eq!(
+        reported_scratch_dir(&log, SCRATCH_RETAINED)
+            .canonicalize()
+            .unwrap(),
+        directory.path().canonicalize().unwrap()
+    );
+}
+
 fn run_script(script: &Path, cwd: &Path, args: &[&str]) -> (Option<i32>, String) {
-    let out = Command::new(script)
+    #[cfg(windows)]
+    let mut command = {
+        let bash = git_shell_tool("bash.exe");
+        let mut path = vec![bash.parent().unwrap().to_path_buf()];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut command = Command::new(bash);
+        command.env("PATH", std::env::join_paths(path).unwrap());
+        command.args(["--noprofile", "--norc"]).arg(
+            script
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+        );
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new(script);
+    let out = command
         .current_dir(cwd)
         .args(args)
         .output()
-        .expect("spawn scripts/build-from-archive.sh; is the exec bit committed?");
+        .expect("spawn scripts/build-from-archive.sh through its platform interpreter");
     let log = format!(
         "exit: {:?}\n--- stdout ---\n{}--- stderr ---\n{}",
         out.status.code(),
@@ -321,7 +397,9 @@ fn archive_build_leaves_shared_checkout_untouched() {
             "--name",
             "bead-archive-test",
             "--out",
-            &out_dir.display().to_string(),
+            &out_dir
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
         ],
     );
     assert_eq!(
@@ -332,9 +410,10 @@ fn archive_build_leaves_shared_checkout_untouched() {
 
     // The run really built and pinned something -- guards against a vacuous
     // exit 0 from a script that silently stopped early.
+    let pin_name = format!("bead-archive-test{}", std::env::consts::EXE_SUFFIX);
     assert!(
-        out_dir.join("bead-archive-test").is_file()
-            && out_dir.join("bead-archive-test.metadata.json").is_file(),
+        out_dir.join(&pin_name).is_file()
+            && out_dir.join(format!("{pin_name}.metadata.json")).is_file(),
         "the run exited 0 but did not produce the pin and its metadata in {}:\n{log}",
         out_dir.display()
     );
@@ -377,7 +456,9 @@ fn failed_archive_build_retains_scratch_dir() {
             "--name",
             "bead-archive-test",
             "--out",
-            &out_dir.display().to_string(),
+            &out_dir
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
         ],
     );
     assert_ne!(

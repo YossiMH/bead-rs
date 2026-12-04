@@ -1,3 +1,6 @@
 # Content-addressed fixtures must retain their committed bytes on every OS.
 tests/fixtures/**/*.json -text
 tests/fixtures/**/*.jsonl -text
+
+# The archive builder runs through Bash on Windows as well as Unix.
+scripts/build-from-archive.sh text eol=lf
