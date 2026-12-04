@@ -550,6 +550,39 @@ fn failed_index_stage_can_resume_without_reimporting_history() {
     let lock = dir.join(".git/index.lock");
     let current = checkpoint(dir).join("current.json");
     let current_before = fs::read(&current).unwrap();
+
+    let unrelated = "unrelated-conflict.txt";
+    fs::write(
+        dir.join(unrelated),
+        b"The operator will resolve this file.\n",
+    )
+    .unwrap();
+    let entries = ok(git(
+        dir,
+        &["ls-files", "-u", "--", ".beads/checkpoint/current.json"],
+    ));
+    let mut add_unrelated = Command::new("git")
+        .current_dir(dir)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = add_unrelated.stdin.take().unwrap();
+    for entry in entries.lines() {
+        let (index_entry, _) = entry.split_once('\t').unwrap();
+        writeln!(input, "{index_entry}\t{unrelated}").unwrap();
+    }
+    drop(input);
+    assert!(add_unrelated.wait().unwrap().success());
+    let unrelated_index = ok(git(dir, &["ls-files", "-u", "--", unrelated]));
+    assert_eq!(unrelated_index.lines().count(), 3);
+
+    let ordinary = "staged-work.txt";
+    fs::write(dir.join(ordinary), b"Already staged work.\n").unwrap();
+    ok(git(dir, &["add", "--", ordinary]));
+    let ordinary_index = ok(git(dir, &["ls-files", "--stage", "--", ordinary]));
+    fs::write(dir.join(ordinary), b"Independent unstaged work.\n").unwrap();
+
     fs::write(&lock, b"simulated index writer").unwrap();
     let first = bead(dir, &["sync", "resolve", "--actor", "reviewer"]);
     assert!(!first.status.success());
@@ -564,9 +597,34 @@ fn failed_index_stage_can_resume_without_reimporting_history() {
     let published_events = max_event(&db);
     fs::remove_file(lock).unwrap();
 
-    ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    let retry = ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
     assert_eq!(max_event(&db), published_events);
-    assert!(ok(git(dir, &["ls-files", "-u", "--", ".beads/checkpoint"])).is_empty());
+    let unresolved = ok(git(dir, &["ls-files", "-u", "--", ".beads/checkpoint"]));
+    assert!(
+        unresolved.is_empty(),
+        "{retry}\nUnmerged checkpoint entries:\n{unresolved}"
+    );
+    let previous = fs::read_to_string(checkpoint(dir).join("previous.json")).unwrap();
+    assert_eq!(
+        ok(git(dir, &["show", ":0:.beads/checkpoint/previous.json"])),
+        previous.trim()
+    );
+    assert_eq!(
+        ok(git(dir, &["ls-files", "-u", "--", unrelated])),
+        unrelated_index
+    );
+    assert_eq!(
+        fs::read(dir.join(unrelated)).unwrap(),
+        b"The operator will resolve this file.\n"
+    );
+    assert_eq!(
+        ok(git(dir, &["ls-files", "--stage", "--", ordinary])),
+        ordinary_index
+    );
+    assert_eq!(
+        fs::read(dir.join(ordinary)).unwrap(),
+        b"Independent unstaged work.\n"
+    );
 }
 
 #[test]
@@ -802,11 +860,15 @@ fn remote_advanced_commit_can_resume_after_pointer_publication_failure() {
     ));
     assert!(dry.contains("already_merged"));
     assert_eq!(fs::read(&current).unwrap(), pointers_before);
-    ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    let retry = ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
     assert_eq!(max_event(&db), merged_events);
     assert_ne!(
         pointer(dir)["generation_id"],
         local_generation["generation_id"]
     );
-    assert!(ok(git(dir, &["ls-files", "-u", "--", ".beads/checkpoint"])).is_empty());
+    let unresolved = ok(git(dir, &["ls-files", "-u", "--", ".beads/checkpoint"]));
+    assert!(
+        unresolved.is_empty(),
+        "{retry}\nUnmerged checkpoint entries:\n{unresolved}"
+    );
 }
