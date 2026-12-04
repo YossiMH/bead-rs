@@ -266,7 +266,9 @@ fn canonical_request(command: &Command) -> Option<CanonicalRequest<'_>> {
                 .optional("unsupported.body", opts.body.as_deref()),
         ),
         Command::Reopen(opts) => Some(
-            CanonicalRequest::new(record_selector("issue", &opts.id), "cli").field("id", &opts.id),
+            CanonicalRequest::new(record_selector("issue", &opts.id), "cli")
+                .field("id", &opts.id)
+                .optional("override_claim", opts.override_claim.as_deref()),
         ),
         Command::Resolve(opts) => Some(
             CanonicalRequest::new(record_selector("issue", &opts.id), "cli")

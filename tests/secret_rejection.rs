@@ -1,7 +1,7 @@
 //! End-to-end coverage for the secret-rejection contract at the CLI boundary.
 
 use assert_cmd::Command;
-use bead_rs::scan::{rules::encode_base62_crc32, Checksum};
+use bead_rs::scan::{rules::encode_base62_crc32, Checksum, Field, ScanConfig};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::path::Path;
@@ -200,6 +200,101 @@ fn aws_secret_access_key_assignment_rejects_atomically_without_disclosure() {
     assert!(stderr.contains("aws-secret-access-key-assignment"));
     assert!(!stderr.contains(&assignment));
     assert!(!stdout.contains(&assignment));
+}
+
+#[test]
+fn reopen_override_reason_is_scanned_for_commit_and_dry_run() {
+    let workspace = tempfile::tempdir().unwrap();
+    Command::cargo_bin("bead")
+        .unwrap()
+        .current_dir(workspace.path())
+        .args([
+            "init",
+            "--prefix",
+            "secret-reopen",
+            "--skip-foreign-workspace",
+            "--no-auto-flush",
+        ])
+        .assert()
+        .success();
+    let created = Command::cargo_bin("bead")
+        .unwrap()
+        .current_dir(workspace.path())
+        .args(["create", "--title", "reopen scan target", "--no-auto-flush"])
+        .output()
+        .unwrap();
+    assert!(created.status.success());
+    let issue_id = String::from_utf8(created.stdout).unwrap().trim().to_owned();
+    Command::cargo_bin("bead")
+        .unwrap()
+        .current_dir(workspace.path())
+        .args([
+            "close",
+            &issue_id,
+            "--reason",
+            "closed for synthetic scan coverage",
+            "--no-auto-flush",
+        ])
+        .assert()
+        .success();
+
+    let lifecycle_before: (String, Option<String>, i64) =
+        Connection::open(workspace.path().join(".beads/beads.db"))
+            .unwrap()
+            .query_row(
+                "SELECT base_status, assignee, revision FROM issues WHERE id = ?1",
+                [&issue_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+    let counts_before = counts(workspace.path());
+    let synthetic_assignment = aws_secret_access_key_assignment();
+    let fixture_scan = bead_rs::scan::scan(
+        &ScanConfig::enforce(),
+        "issue:synthetic",
+        &[Field::new("override_claim", &synthetic_assignment)],
+    );
+    assert!(fixture_scan
+        .blocking
+        .iter()
+        .any(|finding| finding.rule_id == "aws-secret-access-key-assignment"));
+
+    for dry_run in [false, true] {
+        let mut command = Command::cargo_bin("bead").unwrap();
+        command
+            .current_dir(workspace.path())
+            .args(["reopen", &issue_id, "--override-claim"])
+            .arg(&synthetic_assignment)
+            .arg("--no-auto-flush");
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let rejected = command.output().unwrap();
+
+        assert_eq!(
+            rejected.status.code(),
+            Some(2),
+            "dry_run={dry_run}, stderr={}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert_eq!(counts(workspace.path()), counts_before);
+        let lifecycle_after: (String, Option<String>, i64) =
+            Connection::open(workspace.path().join(".beads/beads.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT base_status, assignee, revision FROM issues WHERE id = ?1",
+                    [&issue_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+        assert_eq!(lifecycle_after, lifecycle_before);
+
+        let stderr = String::from_utf8(rejected.stderr).unwrap();
+        let stdout = String::from_utf8(rejected.stdout).unwrap();
+        assert!(stderr.contains("aws-secret-access-key-assignment"));
+        assert!(!stderr.contains(&synthetic_assignment));
+        assert!(!stdout.contains(&synthetic_assignment));
+    }
 }
 
 #[test]
