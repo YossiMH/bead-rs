@@ -506,15 +506,167 @@ fn verify_stage_zero_retained(workspace_root: &Path, checkpoint_dir: &Path) -> R
         let staged = blob_bytes(workspace_root, oid).map_err(|error| {
             anyhow!("Cannot read Git index content for stage-0 checkpoint file {git_path}: {error}")
         })?;
-        if actual != staged {
-            let checkout = read_only_git(
-                workspace_root,
-                &["cat-file", "--filters", &format!("--path={git_path}"), oid],
-            );
-            if !checkout.is_ok_and(|expected| actual == expected) {
-                bail!("Tracked stage-0 checkpoint file has unstaged changes: {git_path}");
+        if !matches_checkout_blob(workspace_root, git_path, oid, &actual, &staged) {
+            bail!("Tracked stage-0 checkpoint file has unstaged changes: {git_path}");
+        }
+    }
+    Ok(())
+}
+
+fn matches_checkout_blob(
+    workspace_root: &Path,
+    git_path: &str,
+    oid: &str,
+    actual: &[u8],
+    indexed: &[u8],
+) -> bool {
+    actual == indexed
+        || read_only_git(
+            workspace_root,
+            &["cat-file", "--filters", &format!("--path={git_path}"), oid],
+        )
+        .is_ok_and(|expected| actual == expected.as_slice())
+}
+
+fn authenticated_checkpoint_side(
+    workspace_root: &Path,
+    stage: i64,
+    entries: &[(String, String, i64)],
+) -> Result<Option<BTreeMap<String, String>>> {
+    let reference = if stage == 2 {
+        "HEAD"
+    } else if read_only_git(
+        workspace_root,
+        &["rev-parse", "--verify", "--quiet", "REBASE_HEAD^{commit}"],
+    )
+    .is_ok()
+    {
+        "REBASE_HEAD"
+    } else {
+        "MERGE_HEAD"
+    };
+    let Ok(commit) = read_only_git(
+        workspace_root,
+        &["rev-parse", "--verify", "--quiet", reference],
+    ) else {
+        return Ok(None);
+    };
+    let Some((_, current_oid, _)) = entries
+        .iter()
+        .find(|(name, _, number)| name == ".beads/checkpoint/current.json" && *number == stage)
+    else {
+        return Ok(None);
+    };
+    let tree = checkpoint_git_tree(workspace_root, std::str::from_utf8(&commit)?.trim())?;
+    Ok((tree.get("current.json") == Some(current_oid)).then_some(tree))
+}
+
+fn set_v2_selected_root(bytes: &[u8]) -> Option<RestorePointerRoot> {
+    let pointer: RestorePointer = serde_json::from_slice(bytes).ok()?;
+    (pointer.mode == "set-v2").then_some(pointer.active_root)
+}
+
+/// In a rename/rename conflict, Git can put the same merged blob at both
+/// paths, once per side. A native pointer still names each original
+/// immutable manifest. Verify the paired index and worktree evidence before
+/// taking either original from the two authenticated side trees.
+fn recover_rename_conflict_roots(
+    candidate: &mut Candidate,
+    workspace_root: &Path,
+    checkpoint_dir: &Path,
+    entries: &[(String, String, i64)],
+    stage: i64,
+    tree: &BTreeMap<String, String>,
+) -> Result<()> {
+    let roots: Vec<_> = candidate
+        .files
+        .iter()
+        .filter(|(path, _)| matches!(path.as_str(), "current.json" | "previous.json"))
+        .filter_map(|(_, data)| set_v2_selected_root(data))
+        .collect();
+    let opposite_stage = if stage == 2 { 3 } else { 2 };
+    for (path, merged_bytes) in &mut candidate.files {
+        let Some(root) = roots.iter().find(|root| root.path == *path) else {
+            continue;
+        };
+        let git_path = format!(".beads/checkpoint/{path}");
+        let mut own_entries = entries.iter().filter(|(name, _, _)| name == &git_path);
+        let (Some((_, merged_oid, own_stage)), None) =
+            (own_entries.next(), own_entries.next())
+        else {
+            continue;
+        };
+        let Some(original_oid) = tree.get(path) else {
+            continue;
+        };
+        if *own_stage != stage || merged_oid == original_oid {
+            continue;
+        }
+        let mut partners = entries.iter().filter(|(name, oid, number)| {
+            name != &git_path && oid == merged_oid && *number == opposite_stage
+        });
+        let (Some((other_git_path, _, _)), None) = (partners.next(), partners.next()) else {
+            continue;
+        };
+        if entries.iter().filter(|(name, _, _)| name == other_git_path).count() != 1 {
+            continue;
+        }
+        let Some(other_path) = other_git_path.strip_prefix(".beads/checkpoint/") else {
+            continue;
+        };
+        let Some(other_tree) =
+            authenticated_checkpoint_side(workspace_root, opposite_stage, entries)?
+        else {
+            continue;
+        };
+        if tree.contains_key(other_path) || other_tree.contains_key(path) {
+            continue;
+        }
+        let Some(other_oid) = other_tree.get(other_path) else {
+            continue;
+        };
+        if other_oid == merged_oid || other_oid == original_oid {
+            continue;
+        }
+        let mut other_root = None;
+        for pointer in ["current.json", "previous.json"] {
+            if let Some(oid) = other_tree.get(pointer) {
+                let data = blob_bytes(workspace_root, oid).map_err(|error| anyhow!(error))?;
+                if let Some(root) = set_v2_selected_root(&data).filter(|root| root.path == other_path) {
+                    other_root = Some(root);
+                    break;
+                }
             }
         }
+        let Some(other_root) = other_root else { continue };
+        let original = blob_bytes(workspace_root, original_oid).map_err(|error| anyhow!(error))?;
+        let other =
+            blob_bytes(workspace_root, other_oid).map_err(|error| anyhow!(error))?;
+        if format!("{:x}", Sha256::digest(&original)) != root.sha256
+            || format!("{:x}", Sha256::digest(&other)) != other_root.sha256
+        {
+            bail!("Authenticated checkpoint rename roots do not match their native digests");
+        }
+        for (relative, indexed_path) in [
+            (path.as_str(), git_path.as_str()),
+            (other_path, other_git_path.as_str()),
+        ] {
+            let working = checkpoint_dir.join(relative);
+            if !std::fs::symlink_metadata(&working)?.file_type().is_file() {
+                bail!("Checkpoint rename artifact is not a regular file: {indexed_path}");
+            }
+            let actual = std::fs::read(&working)?;
+            if !matches_checkout_blob(
+                workspace_root,
+                indexed_path,
+                merged_oid,
+                &actual,
+                merged_bytes,
+            ) {
+                bail!("Checkpoint rename artifact has unstaged changes: {indexed_path}");
+            }
+        }
+        *merged_bytes = original;
     }
     Ok(())
 }
@@ -534,37 +686,13 @@ fn recover_git_removed_objects(
     if candidate.pointer().map_err(|error| anyhow!(error))?["mode"] != "set-v2" {
         return Ok(candidate.files.len());
     }
-    let (stage, reference) = match &candidate.side {
-        RestoredSide::Ours => (2, "HEAD"),
-        RestoredSide::Theirs => (3, "MERGE_HEAD"),
+    let stage = match &candidate.side {
+        RestoredSide::Ours => 2,
+        RestoredSide::Theirs => 3,
     };
-    let reference = if stage == 3
-        && read_only_git(
-            workspace_root,
-            &["rev-parse", "--verify", "--quiet", "REBASE_HEAD^{commit}"],
-        )
-        .is_ok()
-    {
-        "REBASE_HEAD"
-    } else {
-        reference
-    };
-    let Ok(commit) = read_only_git(
-        workspace_root,
-        &["rev-parse", "--verify", "--quiet", reference],
-    ) else {
+    let Some(tree) = authenticated_checkpoint_side(workspace_root, stage, entries)? else {
         return Ok(candidate.files.len());
     };
-    let tree = checkpoint_git_tree(workspace_root, std::str::from_utf8(&commit)?.trim())?;
-    let Some((_, current_oid, _)) = entries
-        .iter()
-        .find(|(name, _, number)| name == ".beads/checkpoint/current.json" && *number == stage)
-    else {
-        return Ok(candidate.files.len());
-    };
-    if tree.get("current.json") != Some(current_oid) {
-        return Ok(candidate.files.len());
-    }
 
     // Git may resolve a pointer without putting it in the conflict index.
     // Scan the authenticated side's retained view in that case.
@@ -587,6 +715,14 @@ fn recover_git_removed_objects(
             candidate.deleted.push(name.to_owned());
         }
     }
+    recover_rename_conflict_roots(
+        candidate,
+        workspace_root,
+        checkpoint_dir,
+        entries,
+        stage,
+        &tree,
+    )?;
     let first_recovered_object = candidate.files.len();
     for (path, oid) in tree {
         if !is_generation_object_path(&path)

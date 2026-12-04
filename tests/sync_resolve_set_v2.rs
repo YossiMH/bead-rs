@@ -544,6 +544,70 @@ fn sparse_restore_receipt_retains_its_source_local_event_number() {
 }
 
 #[test]
+fn paired_rename_conflict_recovers_checked_native_manifests() {
+    let c = conflict(false, true);
+    let dir = c.local.path();
+    let [ours, theirs] = [2, 3].map(|stage| {
+        let pointer: Value = serde_json::from_str(&ok(git(
+            dir,
+            &["show", &format!(":{stage}:.beads/checkpoint/previous.json")],
+        )))
+        .unwrap();
+        let root = pointer["active_root"]["path"].as_str().unwrap();
+        format!(".beads/checkpoint/{root}")
+    });
+    assert_ne!(ours, theirs);
+    let merged = b"Git's paired rename conflict output\n";
+    fs::write(dir.join(&ours), merged).unwrap();
+    fs::write(dir.join(&theirs), merged).unwrap();
+    let blob = ok(git(dir, &["hash-object", "-w", "--", &ours]));
+    ok(git(
+        dir,
+        &["update-index", "--force-remove", "--", &ours, &theirs],
+    ));
+    let mut index = Command::new("git")
+        .current_dir(dir)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = index.stdin.take().unwrap();
+    writeln!(
+        input,
+        "100644 {blob} 2\t{ours}\n100644 {blob} 3\t{theirs}"
+    )
+    .unwrap();
+    drop(input);
+    assert!(index.wait().unwrap().success());
+
+    let edited = b"An unstaged change to the native artifact\n";
+    fs::write(dir.join(&theirs), edited).unwrap();
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let events = max_event(&db);
+    let refused = bead(dir, &["sync", "resolve", "--actor", "reviewer"]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("Checkpoint rename artifact has unstaged changes"),
+        "{error}"
+    );
+    assert_eq!(fs::read(dir.join(&theirs)).unwrap(), edited);
+    assert_eq!(max_event(&db), events);
+
+    fs::write(dir.join(&theirs), merged).unwrap();
+    let resolved = ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    let body: String = db
+        .query_row("SELECT body FROM comments WHERE id=?1", [&c.comment], |row| row.get(0))
+        .unwrap();
+    assert_eq!(body, BODY);
+    let unresolved = ok(git(dir, &["ls-files", "-u", "--", ".beads/checkpoint"]));
+    assert!(
+        unresolved.is_empty(),
+        "{resolved}\nUnmerged checkpoint entries:\n{unresolved}"
+    );
+}
+
+#[test]
 fn failed_index_stage_can_resume_without_reimporting_history() {
     let c = conflict(false, true);
     let dir = c.local.path();
