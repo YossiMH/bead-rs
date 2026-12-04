@@ -6071,16 +6071,33 @@ fn create_restore_summary(
         "provenance_receipts_restored": staging.receipt_count,
         "replaced_non_empty_target": replaced_non_empty,
     });
+    // Imported wire identities are independent of SQLite rowids. A fresh
+    // clone may ingest a sparse source densely, while an override can leave
+    // the target allocator ahead even after clearing its rows. The first new
+    // local mutation must advance both histories' publication watermarks.
+    let target_high_water: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let sequence = staging
+        .snapshot_sequence
+        .max(target_high_water.unwrap_or(0))
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Restore summary event sequence exhausted"))?;
     tx.execute(
-        "INSERT INTO events (issue_id, kind, actor, time, detail)
-         VALUES (NULL, 'checkpoint_restored', ?1, ?2, ?3)",
+        "INSERT INTO events (sequence, issue_id, kind, actor, time, detail)
+         VALUES (?1, NULL, 'checkpoint_restored', ?2, ?3, ?4)",
         params![
+            sequence,
             actor,
             format_rfc3339(SystemTime::now()),
             serde_json::to_string(&detail)?
         ],
     )?;
-    Ok(tx.last_insert_rowid())
+    Ok(sequence)
 }
 
 /// Create restore receipt
@@ -11223,6 +11240,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(exists, 1, "the table must still be present");
+    }
+
+    #[test]
+    fn restore_summary_advances_both_ingestion_high_water_marks() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::migrations::apply_migrations(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut staging = fork_sequence_staging(true);
+        let source_high_water = staging.snapshot_sequence;
+        assert_eq!(
+            create_restore_summary(&tx, &staging, "operator", false).unwrap(),
+            source_high_water + 1
+        );
+        tx.execute("DELETE FROM events", []).unwrap();
+        staging.snapshot_sequence = 0;
+        assert_eq!(
+            create_restore_summary(&tx, &staging, "operator", true).unwrap(),
+            source_high_water + 2
+        );
+        staging.snapshot_sequence = i64::MAX;
+        assert!(create_restore_summary(&tx, &staging, "operator", true).is_err());
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM events", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 
     fn fork_sequence_staging(with_matching_receipt: bool) -> ForensicStaging {

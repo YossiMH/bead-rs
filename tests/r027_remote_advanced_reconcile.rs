@@ -253,6 +253,112 @@ fn lagging_pair(advancements: usize) -> LaggingPair {
     }
 }
 
+/// Replacing a populated store with a smaller verified generation legitimately
+/// leaves a gap between its local ingestion high-water mark and wire event count.
+fn sparse_checkpoint() -> TempDir {
+    let small = tempfile::tempdir().unwrap();
+    run(small.path(), &["init", "--prefix", "r027"]);
+    create_issue(small.path(), "keep across recovery");
+    let generation = pointer(small.path())["generation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let producer = tempfile::tempdir().unwrap();
+    run(producer.path(), &["init", "--prefix", "r027"]);
+    for title in ["one", "two", "three", "four"] {
+        run(
+            producer.path(),
+            &["--no-auto-flush", "create", "--title", title],
+        );
+    }
+    run(
+        producer.path(),
+        &[
+            "restore",
+            "--source",
+            small.path().join(".beads/checkpoint").to_str().unwrap(),
+            "--generation",
+            &generation,
+            "--actor",
+            "producer",
+            "--allow-non-empty",
+        ],
+    );
+    run(producer.path(), &["sync", "flush-only"]);
+    let published = pointer(producer.path());
+    assert!(
+        published["snapshot_sequence"].as_i64().unwrap()
+            > published["event_count"].as_i64().unwrap() + 1
+    );
+    producer
+}
+
+fn restore_tracked_checkpoint(producer: &Path) -> TempDir {
+    let clone = tempfile::tempdir().unwrap();
+    let base = clone.path().join(".beads");
+    fs::create_dir(&base).unwrap();
+    fs::copy(
+        producer.join(".beads/config.json"),
+        base.join("config.json"),
+    )
+    .unwrap();
+    copy_tree(
+        &producer.join(".beads/checkpoint"),
+        &base.join("checkpoint"),
+    );
+    let generation = pointer(producer)["generation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run(
+        clone.path(),
+        &[
+            "--no-auto-flush",
+            "restore",
+            "--source",
+            ".beads/checkpoint",
+            "--generation",
+            &generation,
+            "--actor",
+            "new-clone",
+        ],
+    );
+    clone
+}
+
+#[test]
+fn fresh_clone_publishes_restored_sparse_generation_with_one_new_event() {
+    let producer = sparse_checkpoint();
+    let clone = restore_tracked_checkpoint(producer.path());
+    let original = generation_event_identities(producer.path());
+    run(clone.path(), &["sync", "flush-only"]);
+    let published = generation_event_identities(clone.path());
+    assert_eq!(&published[..original.len()], original);
+    assert_eq!(published.len(), original.len() + 1);
+    assert_eq!(
+        published.last().unwrap(),
+        &(original[0].0.clone(), original.last().unwrap().1 + 1)
+    );
+    assert_eq!(relationship(clone.path()), "aligned");
+}
+
+#[test]
+fn sparse_clone_refuses_a_changed_upstream_generation_after_restore() {
+    let producer = sparse_checkpoint();
+    let clone = restore_tracked_checkpoint(producer.path());
+    create_issue(producer.path(), "changed upstream");
+    create_issue(producer.path(), "further upstream");
+    pull_checkpoint(producer.path(), clone.path());
+    let before = pointer(clone.path());
+    let refusal = bead(clone.path())
+        .args(["sync", "flush-only"])
+        .assert()
+        .code(5);
+    assert!(String::from_utf8_lossy(&refusal.get_output().stderr).contains("event-stream superset"));
+    assert_eq!(pointer(clone.path()), before);
+}
+
 /// A lagging pair with the clone's checkpoint already pulled into the
 /// origin: the canonical remote-advanced state.
 fn remote_advanced_pair(advancements: usize) -> LaggingPair {

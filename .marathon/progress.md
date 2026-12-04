@@ -2859,3 +2859,19 @@ A permanent real-directory test with spaces failed on the old MSYS path handling
 The first F: test cache carried an inherited Low integrity label that prevented MSYS from creating its session object. The verification target was compiled directly in an ordinary private C: temporary directory; no executable was relocated and no security label, ACL, global PATH, live task store or installed application was changed. An interrupted archive run and its partial files were retained before the completed run. The earlier production Windows repairs remain published at 11d7a29e and their installed executable remains unchanged by this test-only increment.
 
 Broader native test accounting and the original ELF-pin comparisons are tracked separately; this entry does not claim a complete repository test run. The committed comparison pin bytes and assertions remain unchanged.
+
+### 2026-12-04 Verified restore of sparse event history
+
+A producer restored over four existing events, republished two wire events, and
+left a checkpoint with a larger local ingestion sequence. A clone recovered
+from that tracked checkpoint, but its next flush failed with exit 5 because
+its new restore event received local rowid 3. A permanent CLI regression
+reproduced the failure on 59990ab2. A unit regression independently observed
+a new summary at 1 for a verified snapshot at 53.
+
+Verified restore now allocates its new summary one past both the source snapshot
+and the target event allocator in the activation transaction. Imported wire
+identities and the covered-ahead classifier are untouched. Separate regressions
+exercise a changed upstream generation, the retained target allocator after row
+deletion, and exhaustion. The test runs and independent review were in progress
+when this source increment was backed up.
