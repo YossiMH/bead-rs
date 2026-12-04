@@ -661,6 +661,51 @@ fn dense_restore_and_comment_can_share_a_publication() {
 }
 
 #[test]
+fn stage_zero_retained_pointer_cannot_be_overwritten_with_unstaged_changes() {
+    let c = fixture(false, false, FixtureMode::OnePublication);
+    let dir = c.local.path();
+    let path = checkpoint(dir).join("previous.json");
+    let stage_zero = ok(git(dir, &["show", ":0:.beads/checkpoint/previous.json"]));
+    let mut edited = fs::read(&path).unwrap();
+    assert_eq!(String::from_utf8_lossy(&edited).trim(), stage_zero);
+    edited.extend_from_slice(b"\n ");
+    fs::write(&path, &edited).unwrap();
+    let index = dir.join(".git/index");
+    let saved_index = fs::read(&index).unwrap();
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let events = max_event(&db);
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(&path).unwrap();
+        }
+        for dry_run in [true, false] {
+            let mut args = vec!["sync", "resolve", "--actor", "reviewer"];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let refused = bead(dir, &args);
+            let error = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success());
+            if missing {
+                assert!(
+                    error.contains("Cannot inspect tracked stage-0 checkpoint file"),
+                    "{error}"
+                );
+                assert!(!path.exists());
+            } else {
+                assert!(
+                    error.contains("Tracked stage-0 checkpoint file has unstaged changes"),
+                    "{error}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), edited);
+            }
+            assert_eq!(max_event(&db), events);
+            assert_eq!(fs::read(&index).unwrap(), saved_index);
+        }
+    }
+}
+
+#[test]
 fn an_unreadable_index_blob_cannot_be_treated_as_a_deletion() {
     let c = conflict(false, true);
     let dir = c.local.path();

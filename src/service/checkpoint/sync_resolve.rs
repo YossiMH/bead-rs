@@ -459,6 +459,66 @@ fn checkpoint_git_tree(workspace_root: &Path, tree: &str) -> Result<BTreeMap<Str
     Ok(blobs)
 }
 
+/// A clean index entry is not proof that its separate worktree copy is
+/// safe to replace. Accept both exact native bytes and Git's expected
+/// checkout representation (for example, a configured CRLF conversion).
+fn verify_stage_zero_retained(workspace_root: &Path, checkpoint_dir: &Path) -> Result<()> {
+    let listing = read_only_git(
+        workspace_root,
+        &[
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+            ".beads/checkpoint/previous.json",
+            ".beads/checkpoint/forensic.jsonl",
+        ],
+    )
+    .map_err(|error| anyhow!(error))?;
+    for row in std::str::from_utf8(&listing)?
+        .split('\0')
+        .filter(|row| !row.is_empty())
+    {
+        let (meta, git_path) = row
+            .split_once('\t')
+            .ok_or_else(|| anyhow!("Malformed retained checkpoint index row"))?;
+        let mut fields = meta.split_whitespace();
+        let (Some(mode), Some(oid), Some(stage)) = (fields.next(), fields.next(), fields.next())
+        else {
+            bail!("Malformed retained checkpoint index row");
+        };
+        if stage != "0" {
+            continue;
+        }
+        let relative = git_path
+            .strip_prefix(".beads/checkpoint/")
+            .ok_or_else(|| anyhow!("Unexpected retained checkpoint index path"))?;
+        let path = checkpoint_dir.join(relative);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            anyhow!("Cannot inspect tracked stage-0 checkpoint file {git_path}: {error}")
+        })?;
+        if !matches!(mode, "100644" | "100755") || !metadata.file_type().is_file() {
+            bail!("Tracked stage-0 checkpoint path is not a regular file: {git_path}");
+        }
+        let actual = std::fs::read(&path).map_err(|error| {
+            anyhow!("Cannot read tracked stage-0 checkpoint file {git_path}: {error}")
+        })?;
+        let staged = blob_bytes(workspace_root, oid).map_err(|error| {
+            anyhow!("Cannot read Git index content for stage-0 checkpoint file {git_path}: {error}")
+        })?;
+        if actual != staged {
+            let checkout = read_only_git(
+                workspace_root,
+                &["cat-file", "--filters", &format!("--path={git_path}"), oid],
+            );
+            if !checkout.is_ok_and(|expected| actual == expected) {
+                bail!("Tracked stage-0 checkpoint file has unstaged changes: {git_path}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Git may cleanly remove an unchanged artifact still referenced by the
 /// other side's current or previous generation. Read such paths only from
 /// that side's authenticated commit; tracked missing or corrupt files still
@@ -965,6 +1025,13 @@ pub fn resolve_conflicts(
             }
             return Ok(report);
         }
+    }
+    if candidates.iter().any(|candidate| {
+        candidate
+            .pointer()
+            .is_ok_and(|pointer| pointer["mode"] == "set-v2")
+    }) {
+        verify_stage_zero_retained(workspace_root, &checkpoint_dir)?;
     }
     let index_paths = read_only_git(
         workspace_root,
