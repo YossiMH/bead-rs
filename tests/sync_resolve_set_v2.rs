@@ -449,6 +449,44 @@ fn missing_or_corrupt_set_v2_closure_is_rejected_in_preflight() {
 }
 
 #[test]
+fn missing_local_closure_cannot_fall_back_to_an_empty_working_view() {
+    let c = conflict(false, true);
+    let dir = c.local.path();
+    let checkpoint = checkpoint(dir);
+    let local_pointer: Value = serde_json::from_str(&ok(git(
+        dir,
+        &["show", ":2:.beads/checkpoint/current.json"],
+    )))
+    .unwrap();
+    fs::remove_file(checkpoint.join(local_pointer["active_root"]["path"].as_str().unwrap()))
+        .unwrap();
+    for name in ["current.json", "previous.json"] {
+        fs::remove_file(checkpoint.join(name)).unwrap();
+    }
+    let index = dir.join(".git/index");
+    let saved_index = fs::read(&index).unwrap();
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let events_before = max_event(&db);
+    for dry_run in [true, false] {
+        let mut args = vec!["sync", "resolve", "--actor", "reviewer"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let refused = bead(dir, &args);
+        let failure = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success());
+        assert!(
+            failure.contains("locally recorded checkpoint closure could not be verified"),
+            "{failure}"
+        );
+        assert_eq!(max_event(&db), events_before);
+        assert_eq!(fs::read(&index).unwrap(), saved_index);
+        assert!(!checkpoint.join("current.json").exists());
+        assert!(!checkpoint.join("previous.json").exists());
+    }
+}
+
+#[test]
 fn sparse_restore_receipt_retains_its_source_local_event_number() {
     let c = fixture(false, true, FixtureMode::SparseRestore);
     let dir = c.local.path();

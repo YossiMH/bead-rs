@@ -880,20 +880,17 @@ pub fn resolve_conflicts(
             ))
         }
     };
+    let local = local.ok_or_else(|| {
+        anyhow!("sync resolve refused: the locally recorded checkpoint closure could not be verified for retained-generation inspection")
+    })?;
     report.incoming_generation = Some(incoming.generation_id.clone());
     report.restored_side = Some(incoming.side.clone());
     let staged = stage_candidate(&incoming, &checkpoint_dir)?;
     let incoming_checkpoint = staged.path().join("checkpoint");
-    let staged_local = local
-        .map(|candidate| stage_candidate(candidate, &checkpoint_dir))
-        .transpose()?;
     // A marker-filled worktree supplies no trustworthy scan coverage. Scan
-    // both authenticated sides, including their previous generations. If
-    // the local side could not be proved, its ordinary scan still fails closed.
-    let local_checkpoint = staged_local.as_ref().map_or_else(
-        || checkpoint_dir.clone(),
-        |stage| stage.path().join("checkpoint"),
-    );
+    // both authenticated sides, including their previous generations.
+    let staged_local = stage_candidate(local, &checkpoint_dir)?;
+    let local_checkpoint = staged_local.path().join("checkpoint");
     let retained = [incoming_checkpoint.as_path(), local_checkpoint.as_path()];
     candidate_removals(&incoming, &checkpoint_dir)?;
     let working_snapshot = (!dry_run)
@@ -937,18 +934,16 @@ pub fn resolve_conflicts(
                 )));
             }
             let mut local_roots = Vec::new();
-            if staged_local.is_some() {
-                for name in ["current.json", "previous.json"] {
-                    let path = local_checkpoint.join(name);
-                    if path.is_file() {
-                        let pointer = read_restore_pointer(&path)?;
-                        verify_restore_source(&path, &pointer.generation_id)?;
-                        local_roots.push((
-                            pointer.store_uuid,
-                            pointer.snapshot_sequence,
-                            pointer.active_root.sha256,
-                        ));
-                    }
+            for name in ["current.json", "previous.json"] {
+                let path = local_checkpoint.join(name);
+                if path.is_file() {
+                    let pointer = read_restore_pointer(&path)?;
+                    verify_restore_source(&path, &pointer.generation_id)?;
+                    local_roots.push((
+                        pointer.store_uuid,
+                        pointer.snapshot_sequence,
+                        pointer.active_root.sha256,
+                    ));
                 }
             }
             // More than one local mutation can rotate the shared ancestor
@@ -984,9 +979,7 @@ pub fn resolve_conflicts(
             }));
         }
         crate::service::reconcile::SyncRelationship::Behind
-        | crate::service::reconcile::SyncRelationship::Aligned
-            if local.is_some() =>
-        {
+        | crate::service::reconcile::SyncRelationship::Aligned => {
             // The ordinary append already committed. Require the candidate
             // to be a verified live prefix and the locally issued merge
             // to be the most recent event before resuming publication.
