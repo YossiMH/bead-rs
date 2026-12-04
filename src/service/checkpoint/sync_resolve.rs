@@ -20,6 +20,7 @@
 use super::restored_branch::RestoredBranchReport;
 use super::*;
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::Path;
 
 /// The remedy every conflicted-checkpoint report names.
@@ -351,11 +352,7 @@ fn recorded_generation(conn: &rusqlite::Connection) -> Option<(String, String)> 
 /// prefix; the candidate fileset is checkpoint-relative (pointer lookups,
 /// `apply_candidate` writes, and staging deletions all key on bare names
 /// like `current.json`), so the prefix is stripped here.
-fn verified_candidates(
-    workspace_root: &Path,
-    checkpoint_dir: &Path,
-    entries: &[(String, String, i64)],
-) -> Vec<Candidate> {
+fn index_candidates(workspace_root: &Path, entries: &[(String, String, i64)]) -> Vec<Candidate> {
     let checkpoint_relative = |path: &str| {
         path.strip_prefix(crate::service::git::CHECKPOINT_PATHSPEC)
             .unwrap_or(path)
@@ -391,30 +388,28 @@ fn verified_candidates(
             deleted,
         };
         if let Ok(pointer) = candidate.pointer() {
-            if verify_candidate(&candidate, checkpoint_dir).is_ok() {
-                candidates.push(Candidate {
-                    generation_id: pointer
-                        .get("generation_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    root_sha256: pointer
-                        .get("active_root")
-                        .and_then(|r| r.get("sha256"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    side,
-                    ..candidate
-                });
-            }
+            candidates.push(Candidate {
+                generation_id: pointer
+                    .get("generation_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                root_sha256: pointer
+                    .get("active_root")
+                    .and_then(|r| r.get("sha256"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                side,
+                ..candidate
+            });
         }
     }
     candidates
 }
 
 /// Build a checkpoint view without touching the working pointers.
-fn stage_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<tempfile::TempDir> {
+fn snapshot_checkpoint(checkpoint_dir: &Path) -> Result<tempfile::TempDir> {
     let temporary = tempfile::Builder::new()
         .prefix("bead-sync-resolve-")
         .tempdir()?;
@@ -433,14 +428,126 @@ fn stage_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<tempf
         }
         std::fs::copy(source, target)?;
     }
-    apply_candidate(candidate, &staged)?;
     Ok(temporary)
+}
+
+fn stage_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<tempfile::TempDir> {
+    let temporary = snapshot_checkpoint(checkpoint_dir)?;
+    apply_candidate(candidate, &temporary.path().join("checkpoint"))?;
+    Ok(temporary)
+}
+
+fn replace_checkpoint_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("checkpoint file has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".resolve-")
+        .tempfile_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    crate::service::checkpoint_io::replace_durable_file(temporary.path(), path)?;
+    Ok(())
+}
+
+fn restore_working_checkpoint(snapshot: &Path, checkpoint_dir: &Path) -> Result<()> {
+    for relative in enumerate_generation_objects(snapshot)? {
+        replace_checkpoint_file(
+            &checkpoint_dir.join(&relative),
+            &std::fs::read(snapshot.join(relative))?,
+        )?;
+    }
+    // The current pointer is the publication boundary and is installed last.
+    for name in ["forensic.jsonl", "previous.json", "current.json"] {
+        let target = checkpoint_dir.join(name);
+        match std::fs::read(snapshot.join(name)) {
+            Ok(bytes) => replace_checkpoint_file(&target, &bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if target.is_file() {
+                    std::fs::remove_file(target)?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    crate::service::checkpoint_io::sync_directory(checkpoint_dir)?;
+    Ok(())
+}
+
+/// Verify the Git merge base's exact stage-one pointer and root from its
+/// immutable tree. Older generation objects may have left the worktree.
+fn verified_merge_ancestor(
+    workspace_root: &Path,
+    stage_one_oid: &str,
+) -> Result<Option<RestorePointer>> {
+    let Ok(bases) = read_only_git(
+        workspace_root,
+        &["merge-base", "--all", "HEAD", "MERGE_HEAD"],
+    ) else {
+        return Ok(None);
+    };
+    let bases = std::str::from_utf8(&bases)?;
+    let mut lines = bases.lines();
+    let Some(base) = lines.next() else {
+        return Ok(None);
+    };
+    if lines.next().is_some() {
+        return Ok(None);
+    }
+    let listing = read_only_git(
+        workspace_root,
+        &["ls-tree", "-r", "-z", base, "--", ".beads/checkpoint"],
+    )
+    .map_err(|e| anyhow!(e))?;
+    let temporary = tempfile::Builder::new()
+        .prefix("bead-sync-ancestor-")
+        .tempdir()?;
+    for line in std::str::from_utf8(&listing)?
+        .split('\0')
+        .filter(|line| !line.is_empty())
+    {
+        let (info, path) = line
+            .split_once('\t')
+            .ok_or_else(|| anyhow!("Malformed checkpoint Git tree row"))?;
+        let path = path
+            .strip_prefix(".beads/checkpoint/")
+            .ok_or_else(|| anyhow!("Unexpected checkpoint Git path"))?;
+        if path != "current.json" && path != "forensic.jsonl" && !is_generation_object_path(path) {
+            continue;
+        }
+        let mut fields = info.split_whitespace();
+        if fields.next() != Some("100644") || fields.next() != Some("blob") {
+            bail!("Checkpoint merge-base path is not a regular file: {}", path);
+        }
+        let oid = fields
+            .next()
+            .ok_or_else(|| anyhow!("Missing checkpoint Git blob identity"))?;
+        if path == "current.json" && oid != stage_one_oid {
+            return Ok(None);
+        }
+        let target = temporary.path().join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            target,
+            blob_bytes(workspace_root, oid).map_err(|e| anyhow!(e))?,
+        )?;
+    }
+    let path = temporary.path().join("current.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let pointer = read_restore_pointer(&path)?;
+    verify_restore_source(&path, &pointer.generation_id)?;
+    Ok(Some(pointer))
 }
 
 /// Apply the chosen candidate to the worktree checkpoint directory: write
 /// its blobs, remove the paths it deletes, and remove the pointer's
 /// tombstones. Returns checkpoint-relative deletions for staging.
-fn apply_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<Vec<String>> {
+fn candidate_removals(candidate: &Candidate, checkpoint_dir: &Path) -> Result<Vec<String>> {
     let allowed = |path: &str| {
         matches!(path, "current.json" | "previous.json" | "forensic.jsonl")
             || is_generation_object_path(path)
@@ -470,19 +577,33 @@ fn apply_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<Vec<S
         .chain(&removals)
     {
         let mut path = checkpoint_dir.to_path_buf();
-        for component in Path::new(relative).components() {
+        let mut components = Path::new(relative).components().peekable();
+        while let Some(component) = components.next() {
             path.push(component);
-            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
-                bail!("checkpoint path contains a symlink: {}", relative);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata)
+                    if metadata.is_symlink()
+                        || metadata.is_dir() != components.peek().is_some() =>
+                {
+                    bail!("checkpoint path has an unexpected file type: {}", relative);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
             }
         }
     }
-    for (path, bytes) in &candidate.files {
-        let target = checkpoint_dir.join(path);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| anyhow!("{}: {}", parent.display(), e))?;
-        }
-        std::fs::write(&target, bytes).map_err(|e| anyhow!("{}: {}", target.display(), e))?;
+    Ok(removals)
+}
+
+fn apply_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<Vec<String>> {
+    let removals = candidate_removals(candidate, checkpoint_dir)?;
+    for (path, bytes) in candidate
+        .files
+        .iter()
+        .filter(|(path, _)| path != "current.json")
+    {
+        replace_checkpoint_file(&checkpoint_dir.join(path), bytes)?;
     }
     for path in &removals {
         let target = checkpoint_dir.join(path);
@@ -490,7 +611,84 @@ fn apply_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<Vec<S
             std::fs::remove_file(&target).map_err(|e| anyhow!("{}: {}", target.display(), e))?;
         }
     }
+    if let Some((path, bytes)) = candidate
+        .files
+        .iter()
+        .find(|(path, _)| path == "current.json")
+    {
+        replace_checkpoint_file(&checkpoint_dir.join(path), bytes)?;
+    }
     Ok(removals)
+}
+
+/// If publication succeeded but Git staging failed, the working generation
+/// and its stored merge receipt authenticate the one resolved incoming side.
+fn published_resolution<'a>(
+    conn: &rusqlite::Connection,
+    checkpoint_base: &Path,
+    candidates: &'a [Candidate],
+    recorded: Option<&(String, String)>,
+) -> Result<Option<&'a Candidate>> {
+    let checkpoint_dir = checkpoint_base.join("checkpoint");
+    let current_path = checkpoint_dir.join("current.json");
+    let Ok(current) = read_restore_pointer(&current_path) else {
+        return Ok(None);
+    };
+    if !recorded.is_some_and(|(generation, root)| {
+        generation == &current.generation_id && root == &current.active_root.sha256
+    }) {
+        return Ok(None);
+    }
+    let previous_path = checkpoint_dir.join("previous.json");
+    let previous = read_restore_pointer(&previous_path)?;
+    let Some(incoming) = candidates.iter().find(|candidate| {
+        candidate.generation_id == previous.generation_id
+            && candidate.root_sha256 == previous.active_root.sha256
+    }) else {
+        return Ok(None);
+    };
+    let receipt: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provenance_receipts WHERE kind = 'merge'
+          AND result = 'success' AND source_root_sha256 = ?1 AND target_store_uuid = ?2)",
+        params![&incoming.root_sha256, &current.store_uuid],
+        |row| row.get(0),
+    )?;
+    if !receipt {
+        return Ok(None);
+    }
+    verify_restore_source(&current_path, &current.generation_id)?;
+    verify_restore_source(&previous_path, &previous.generation_id)?;
+    if crate::service::reconcile::classify(conn, checkpoint_base)?.relationship
+        != crate::service::reconcile::SyncRelationship::Aligned
+    {
+        bail!("Published resolution no longer agrees with the live store");
+    }
+    Ok(Some(incoming))
+}
+
+fn stage_resolution(
+    publication: &CheckpointPublicationLock,
+    workspace_root: &Path,
+    checkpoint_dir: &Path,
+    removals: &[String],
+) -> Result<Vec<String>> {
+    let staged = (|| -> Result<Vec<String>> {
+        let present = fileset_present(checkpoint_dir)?;
+        let mut deleted = fileset_deleted(checkpoint_dir)?;
+        deleted.extend(removals.iter().cloned());
+        deleted.retain(|path| !present.contains(path));
+        deleted.sort();
+        deleted.dedup();
+        crate::service::git_stage::stage_published_checkpoint_holding(
+            publication,
+            workspace_root,
+            checkpoint_dir,
+            &present,
+            &deleted,
+        )
+        .map_err(|e| anyhow!(e))
+    })();
+    staged.map_err(|e| anyhow!("Merge and checkpoint were published, but Git staging failed: {}. Fix Git staging and rerun bead sync resolve.", e))
 }
 
 /// `bead sync resolve`: resolve a git-conflicted checkpoint set.
@@ -509,6 +707,12 @@ pub fn resolve_conflicts(
 ) -> Result<ResolveReport> {
     validate_restore_actor(actor)?;
     let checkpoint_dir = checkpoint_base.join("checkpoint");
+    if [checkpoint_base, &checkpoint_dir]
+        .into_iter()
+        .any(Path::is_symlink)
+    {
+        bail!("sync resolve requires a regular workspace checkpoint directory");
+    }
     let scan = scan_conflicts(workspace_root, &checkpoint_dir);
     let mut report = ResolveReport {
         unmerged_paths: scan.unmerged.clone(),
@@ -528,7 +732,11 @@ pub fn resolve_conflicts(
 
     // Serialize against publication and concurrent recovery, exactly like
     // the other explicit recovery paths.
-    let publication = acquire_checkpoint_publication_lock(&checkpoint_dir)?;
+    let preview_lock = dry_run.then(tempfile::tempdir).transpose()?;
+    let lock_path = preview_lock
+        .as_ref()
+        .map_or(checkpoint_dir.as_path(), |directory| directory.path());
+    let publication = acquire_checkpoint_publication_lock(lock_path)?;
 
     let entries = unmerged_entries(workspace_root, crate::service::git::CHECKPOINT_PATHSPEC)
         .map_err(|e| anyhow!("sync resolve: git ls-files failed: {}", e))?;
@@ -543,7 +751,7 @@ pub fn resolve_conflicts(
         )));
     }
 
-    let candidates = verified_candidates(workspace_root, &checkpoint_dir, &entries);
+    let mut candidates = index_candidates(workspace_root, &entries);
     let recorded = {
         let conn = store.conn();
         recorded_generation(conn)
@@ -553,6 +761,27 @@ pub fn resolve_conflicts(
             c.generation_id == *generation && c.root_sha256 == *hash
         })
     };
+    if !candidates.iter().any(is_local) {
+        if let Some(incoming) = published_resolution(
+            store.conn(),
+            checkpoint_base,
+            &candidates,
+            recorded.as_ref(),
+        )? {
+            report.incoming_generation = Some(incoming.generation_id.clone());
+            report.restored_side = Some(incoming.side.clone());
+            if !dry_run {
+                report.staged = stage_resolution(
+                    &publication,
+                    workspace_root,
+                    &checkpoint_dir,
+                    &incoming.deleted,
+                )?;
+            }
+            return Ok(report);
+        }
+    }
+    candidates.retain(|candidate| verify_candidate(candidate, &checkpoint_dir).is_ok());
     let local = candidates.iter().find(|candidate| is_local(candidate));
     let incoming: Candidate = match candidates
         .iter()
@@ -585,6 +814,13 @@ pub fn resolve_conflicts(
     report.incoming_generation = Some(incoming.generation_id.clone());
     report.restored_side = Some(incoming.side.clone());
     let staged = stage_candidate(&incoming, &checkpoint_dir)?;
+    candidate_removals(&incoming, &checkpoint_dir)?;
+    let working_snapshot = (!dry_run)
+        .then(|| snapshot_checkpoint(&checkpoint_dir))
+        .transpose()?;
+    let mut config = super::load_checkpoint_config(checkpoint_base)?;
+    // The resolver stages once, with error reporting and an authenticated retry.
+    config.auto_stage = Some(false);
 
     // Both modes reconcile the same isolated input. Only a successful live
     // merge may replace the working checkpoint pointers.
@@ -643,9 +879,7 @@ pub fn resolve_conflicts(
                 .iter()
                 .find(|(path, _, stage)| *stage == 1 && path == ".beads/checkpoint/current.json")
             {
-                let bytes = blob_bytes(workspace_root, oid).map_err(|e| anyhow!(e))?;
-                let ancestor: RestorePointer = serde_json::from_slice(&bytes)?;
-                if ancestor.schema_version == 1 && !ancestor.store_uuid.is_empty() {
+                if let Some(ancestor) = verified_merge_ancestor(workspace_root, oid)? {
                     local_roots.push((
                         ancestor.store_uuid,
                         ancestor.snapshot_sequence,
@@ -681,37 +915,26 @@ pub fn resolve_conflicts(
     if dry_run {
         return Ok(report);
     }
-    let removals = apply_candidate(&incoming, &checkpoint_dir)?;
-
-    // Republish when the merge left the checkpoint behind (automatic
-    // publication already covered it otherwise), then stage exactly the
-    // verified fileset so `git rebase --continue` or `git commit` proceeds.
-    let after = {
-        let conn = store.conn();
-        crate::service::reconcile::classify(conn, checkpoint_base)?
-    };
-    if report.branch_imported.is_some()
-        || after.relationship == crate::service::reconcile::SyncRelationship::Behind
-    {
-        let config = crate::service::load_checkpoint_config(checkpoint_base)?;
+    let working_snapshot = working_snapshot.expect("live resolution captured working files");
+    let published = (|| -> Result<Vec<String>> {
+        let removals = apply_candidate(&incoming, &checkpoint_dir)?;
         super::publish_forensic_checkpoint_holding(&publication, store, &config, checkpoint_base)?;
-    }
-    let present = fileset_present(&checkpoint_dir)?;
-    let mut deleted: Vec<String> = fileset_deleted(&checkpoint_dir)?;
-    for path in &removals {
-        if !deleted.iter().any(|d| d == path) {
-            deleted.push(path.clone());
+        Ok(removals)
+    })();
+    let removals = match published {
+        Ok(removals) => removals,
+        Err(error) => {
+            if let Err(rollback) = restore_working_checkpoint(
+                &working_snapshot.path().join("checkpoint"),
+                &checkpoint_dir,
+            ) {
+                let retained = working_snapshot.keep();
+                bail!("Merge committed, but checkpoint publication failed: {error}; working checkpoint recovery also failed: {rollback}. Exact working files are retained at {}", retained.display());
+            }
+            bail!("Merge committed, but checkpoint publication failed: {error}. The working checkpoint was restored. Fix publication and rerun bead sync resolve.");
         }
-    }
-    let staged = crate::service::git_stage::stage_published_checkpoint_holding(
-        &publication,
-        workspace_root,
-        &checkpoint_dir,
-        &present,
-        &deleted,
-    )
-    .map_err(|e| anyhow!("sync resolve: staging failed: {}", e))?;
-    report.staged = staged;
+    };
+    report.staged = stage_resolution(&publication, workspace_root, &checkpoint_dir, &removals)?;
     Ok(report)
 }
 
@@ -761,6 +984,7 @@ fn fileset_deleted(checkpoint_dir: &Path) -> Result<Vec<String>> {
 fn restored_comment(
     tx: &Transaction,
     staging: &ForensicStaging,
+    source: &Path,
     live: &[EventRecord],
     boundary: i64,
     local_roots: &[(String, i64, String)],
@@ -782,7 +1006,27 @@ fn restored_comment(
         .as_str()
         .ok_or_else(|| anyhow!("missing restore source root"))?;
     let source_sequence = restore.detail["snapshot_sequence"].as_i64();
-    let restore_origin = format!("local-{}", restore.origin_event_sequence);
+    // The receipt's local insertion number can differ from the event's
+    // immutable wire-origin number in a restored, sparse store. Bind it to
+    // the independently verified generation ending in this restore event.
+    let previous_path = source.join("previous.json");
+    let previous_pointer = read_restore_pointer(&previous_path)?;
+    let previous = verify_restore_source(&previous_path, &previous_pointer.generation_id)?;
+    let previous_event = previous
+        .staging
+        .events
+        .last()
+        .ok_or_else(|| anyhow!("Conflict branch previous generation has no restore event"))?;
+    let expected_previous = &staging.events[..staging.events.len() - 1];
+    if serde_json::to_value(previous_event)? != serde_json::to_value(restore)?
+        || serde_json::to_value(&previous.staging.events)?
+            != serde_json::to_value(expected_previous)?
+    {
+        bail!(
+            "Conflict branch previous generation does not prove the complete source restore prefix"
+        );
+    }
+    let restore_origin = format!("local-{}", previous_pointer.snapshot_sequence);
     let receipts: Vec<_> = staging
         .receipts
         .iter()
@@ -803,6 +1047,16 @@ fn restored_comment(
     let [receipt] = receipts.as_slice() else {
         bail!("Conflict branch recovery event requires exactly one matching restore receipt");
     };
+    let receipt_in_previous = previous
+        .staging
+        .receipts
+        .iter()
+        .find(|previous_receipt| previous_receipt.receipt_id == receipt.receipt_id)
+        .map(serde_json::to_value)
+        .transpose()?;
+    if receipt_in_previous != Some(serde_json::to_value(receipt)?) {
+        bail!("Conflict branch previous generation does not contain the source restore receipt");
+    }
     let receipt_fields = [
         &receipt.receipt_id,
         &receipt.kind,
@@ -1039,7 +1293,7 @@ pub fn import_conflict_branch(
             bail!("Conflict branch requires attempt outcomes already present identically in the target");
         }
     }
-    let replay = restored_comment(&tx, &staging, &live, boundary, local_roots)?;
+    let replay = restored_comment(&tx, &staging, source, &live, boundary, local_roots)?;
     let mut new_ids = HashSet::new();
     for event in staging
         .events

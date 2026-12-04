@@ -770,6 +770,10 @@ fn execute_command(mut cli: Cli) -> Result<()> {
     }
     let restore_without_probe = matches!(&cli.command, Command::Restore(_));
     let init_without_probe = matches!(&cli.command, Command::Init(_));
+    let sync_resolve_preview = matches!(
+        &cli.command,
+        Command::Sync(cli::SyncCommand::Resolve(opts)) if opts.dry_run
+    );
     let prepared_scan = cli_secret_scan::prepare(&cli)?;
     // `init` owns schema upgrade reporting and snapshots the pre-migration
     // version itself. The ordinary publication probe opens through the
@@ -777,7 +781,7 @@ fn execute_command(mut cli: Cli) -> Result<()> {
     // before dispatch and make `init` falsely report an already-current
     // schema. Init has dedicated publication handling below for the only
     // case that needs it: a newly created workspace.
-    let mut probe = if redaction_command || init_without_probe {
+    let mut probe = if redaction_command || init_without_probe || sync_resolve_preview {
         None
     } else {
         publication_probe(no_auto_flush)
@@ -3450,7 +3454,28 @@ fn cmd_sync_resolve(opts: cli::SyncResolveOptions) -> Result<()> {
     let config = store::WorkspaceConfig::discover()?
         .ok_or_else(|| Error::workspace("No workspace found. Run `bead init` first."))?;
     let db_path = config.database_path();
-    let conn = store::open_configured_connection(&db_path)
+    let preview = opts
+        .dry_run
+        .then(tempfile::tempdir)
+        .transpose()
+        .map_err(|e| Error::Internal(e.into()))?;
+    let snapshot = if let Some(directory) = &preview {
+        // VACUUM INTO takes a consistent read snapshot, including committed
+        // WAL content, without opening the authoritative database for writes.
+        let source = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let target = directory.path().join("preview.db");
+        let name = target
+            .to_str()
+            .ok_or_else(|| Error::validation("preview database path must be UTF-8"))?;
+        source.execute("VACUUM INTO ?1", [name])?;
+        Some(target)
+    } else {
+        None
+    };
+    let conn = store::open_configured_connection(snapshot.as_deref().unwrap_or(&db_path))
         .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to open database: {}", e)))?;
     let mut store = store::SqliteStore::from_conn(conn);
     let checkpoint_base = config.root.join(".beads");

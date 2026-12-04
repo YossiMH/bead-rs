@@ -240,9 +240,13 @@ forked identities provides a distributed claim lock.
 
 `bead sync resolve` MUST verify the complete Set v2 closure selected by the
 incoming index side, including a retained previous generation when present.
-The resolver MUST validate and reconcile against an isolated checkpoint view.
-Dry-run and apply MUST classify the same history and reject the same input.
-A rejected reconciliation MUST leave the working pointer and Git index intact.
+The resolver MUST prove any shared Git merge ancestor against the complete
+checkpoint closure in the immutable merge-base tree and the exact stage-one
+pointer blob. Dry-run and apply MUST classify the same history and reject
+the same input against an isolated checkpoint view. Dry-run takes a consistent
+snapshot from a read-only database connection and runs prospective writes
+only in that private copy. A rejected reconciliation MUST leave the working
+pointer and Git index intact.
 
 A same-UUID divergence may admit a verified administrative restore followed
 by one root comment on an existing issue when the restore attests the exact
@@ -252,10 +256,19 @@ identity. The resolver imports only that comment row and records the incoming
 event suffix under a derived branch origin. Its merge proof MUST retain the
 original event identities and source hashes, and the exact source restore
 receipt without assigning its source-local event number to a local event.
+When that number differs from the wire sequence, the verified retained
+generation that ends at the restore MUST bind the local receipt number to
+the exact incoming event prefix.
 Local issue data, assignments, claims, lease credentials and resource locks
 remain unchanged. Repeating the same verified import MUST be idempotent.
 This case grants no authority to import foreign leases or other divergent
 mutations of existing issues.
+
+If publication fails after the database merge commits, the resolver reports
+that boundary and restores its saved working checkpoint files when possible.
+If only Git staging fails after durable publication, repeating the command
+verifies the published checkpoint and retained incoming root against the
+merge receipt before retrying staging without duplicating imported events.
 
 ## Conformance scenarios
 

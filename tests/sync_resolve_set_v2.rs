@@ -4,8 +4,9 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::{
     fs,
+    io::Write,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 use tempfile::TempDir;
 
@@ -83,6 +84,10 @@ struct Conflict {
 const BODY: &str = "The original finished at split search and did not produce a kit.";
 
 fn conflict(same_issue: bool, release_claim: bool) -> Conflict {
+    fixture(same_issue, release_claim, false, false)
+}
+
+fn fixture(same_issue: bool, release_claim: bool, sparse_peer: bool, reverse: bool) -> Conflict {
     let local = tempfile::tempdir().unwrap();
     let peer = tempfile::tempdir().unwrap();
     ok(bead(local.path(), &["init", "--prefix", "trial"]));
@@ -114,6 +119,25 @@ fn conflict(same_issue: bool, release_claim: bool) -> Conflict {
             "trial",
         ],
     ));
+    if sparse_peer {
+        for title in ["private first advance", "private second advance"] {
+            ok(bead(peer.path(), &["create", "--title", title]));
+        }
+        ok(bead(
+            peer.path(),
+            &[
+                "restore",
+                "--source",
+                checkpoint(local.path()).to_str().unwrap(),
+                "--generation",
+                base["generation_id"].as_str().unwrap(),
+                "--actor",
+                "peer-operator",
+                "--allow-non-empty",
+            ],
+        ));
+        assert!(pointer(peer.path())["snapshot_sequence"].as_i64().unwrap() > boundary);
+    }
     let target = if same_issue { physical.clone() } else { model };
     let comment = ok(bead(
         peer.path(),
@@ -168,7 +192,18 @@ fn conflict(same_issue: bool, release_claim: bool) -> Conflict {
         ));
     }
     commit_checkpoint(local.path(), "independent leased claim");
-    let merged = git(local.path(), &["merge", "--no-commit", "peer"]);
+    let incoming = if reverse {
+        ok(git(local.path(), &["switch", "peer"]));
+        let peer_db = peer.path().join(".beads/beads.db");
+        let local_db = local.path().join(".beads/beads.db");
+        assert!(!peer_db.with_extension("db-wal").exists());
+        assert!(!local_db.with_extension("db-wal").exists());
+        fs::copy(peer_db, local_db).unwrap();
+        "main"
+    } else {
+        "peer"
+    };
+    let merged = git(local.path(), &["merge", "--no-commit", incoming]);
     assert_eq!(merged.status.code(), Some(1));
     assert!(
         ok(git(
@@ -219,6 +254,16 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
     let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
     let lease_before = lease(&db, &c.physical);
     let events_before = max_event(&db);
+    let locks = [
+        dir.join(".beads/operation.lock"),
+        checkpoint(dir).join("publish.lock"),
+    ];
+    for path in &locks {
+        fs::remove_file(path).unwrap();
+    }
+    let index_path = dir.join(".git/index");
+    let index_before = fs::read(&index_path).unwrap();
+    let database_before = fs::read(dir.join(".beads/beads.db")).unwrap();
     ok(bead(
         dir,
         &["sync", "resolve", "--actor", "reviewer", "--dry-run"],
@@ -226,6 +271,12 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
     assert_eq!(fs::read(&current).unwrap(), pointers_before);
     assert_eq!(max_event(&db), events_before);
     assert_eq!(lease(&db, &c.physical), lease_before);
+    assert!(locks.iter().all(|path| !path.exists()));
+    assert_eq!(fs::read(index_path).unwrap(), index_before);
+    assert_eq!(
+        fs::read(dir.join(".beads/beads.db")).unwrap(),
+        database_before
+    );
 
     ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
     assert_eq!(lease(&db, &c.physical), lease_before);
@@ -349,6 +400,99 @@ fn missing_or_corrupt_set_v2_closure_is_rejected_in_preflight() {
             &["sync", "resolve", "--actor", "reviewer", "--dry-run"],
         );
         assert!(!r.status.success());
+        assert_eq!(fs::read(&current).unwrap(), before);
+    }
+}
+
+#[test]
+fn sparse_restore_receipt_retains_its_source_local_event_number() {
+    let c = fixture(false, true, true, false);
+    let dir = c.local.path();
+    ok(bead(
+        dir,
+        &["sync", "resolve", "--actor", "reviewer", "--dry-run"],
+    ));
+    ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let extensions: String = db.query_row(
+        "SELECT extensions_json FROM provenance_receipts WHERE source_root_sha256=?1 AND kind='merge'",
+        [&c.peer_root_sha], |row| row.get(0),
+    ).unwrap();
+    let proof: Value = serde_json::from_str(&extensions).unwrap();
+    let receipt = &proof["restored_branch_reconciliation"]["source_restore_receipt"];
+    let receipt_number = receipt["summary_event_identity"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("local-")
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert!(receipt_number > c.boundary);
+}
+
+#[test]
+fn failed_index_stage_can_resume_without_reimporting_history() {
+    let c = conflict(false, true);
+    let dir = c.local.path();
+    let lock = dir.join(".git/index.lock");
+    let current = checkpoint(dir).join("current.json");
+    let current_before = fs::read(&current).unwrap();
+    fs::write(&lock, b"simulated index writer").unwrap();
+    let first = bead(dir, &["sync", "resolve", "--actor", "reviewer"]);
+    assert!(!first.status.success());
+    assert!(String::from_utf8_lossy(&first.stderr)
+        .contains("checkpoint were published, but Git staging failed"));
+    assert_ne!(fs::read(&current).unwrap(), current_before);
+    assert_eq!(fs::read(&lock).unwrap(), b"simulated index writer");
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let published_events = max_event(&db);
+    fs::remove_file(lock).unwrap();
+
+    ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    assert_eq!(max_event(&db), published_events);
+    assert!(ok(git(dir, &["ls-files", "-u", "--", ".beads/checkpoint"])).is_empty());
+}
+
+#[test]
+fn a_conflicting_stage_one_pointer_cannot_attest_the_shared_root() {
+    let c = conflict(false, true);
+    let dir = c.local.path();
+    let rel = ".beads/checkpoint/current.json";
+    let incoming = ok(git(dir, &["rev-parse", &format!(":3:{rel}")]));
+    let mut set_base = Command::new("git")
+        .current_dir(dir)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(set_base.stdin.take().unwrap(), "100644 {incoming} 1\t{rel}").unwrap();
+    assert!(set_base.wait().unwrap().success());
+    let refused = bead(
+        dir,
+        &["sync", "resolve", "--actor", "reviewer", "--dry-run"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains("does not attest the verified shared prefix"));
+}
+
+#[test]
+fn incoming_existing_issue_claim_and_release_are_refused() {
+    let c = fixture(false, true, false, true);
+    let dir = c.local.path();
+    let current = checkpoint(dir).join("current.json");
+    let before = fs::read(&current).unwrap();
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let events = max_event(&db);
+    for args in [
+        vec!["sync", "resolve", "--actor", "reviewer", "--dry-run"],
+        vec!["sync", "resolve", "--actor", "reviewer"],
+    ] {
+        let refused = bead(dir, &args);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr)
+            .contains("edits an existing issue or uses an unsupported event kind"));
+        assert_eq!(max_event(&db), events);
         assert_eq!(fs::read(&current).unwrap(), before);
     }
 }

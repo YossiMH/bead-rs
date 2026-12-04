@@ -65,7 +65,7 @@ fn policy(command: &Command) -> Option<bool> {
             // operation lock with its own verification, like import-only
             // and reconcile. It is also the remedy the conflict guard
             // names, so it must pass while the conflict is present.
-            SyncCommand::Resolve(_) => Some(false),
+            SyncCommand::Resolve(opts) => (!opts.dry_run).then_some(false),
             SyncCommand::Status(_) | SyncCommand::Diff(_) | SyncCommand::Bisect(_) => None,
         },
         Command::Init(_) | Command::Restore(_) | Command::Redact(_) => Some(false),
