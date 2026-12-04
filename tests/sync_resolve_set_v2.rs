@@ -1,7 +1,9 @@
 //! The R027 Git conflict recovery path on the native checkpoint set format.
 
+use bead_rs::service::checkpoint::verify_restore_source;
 use rusqlite::Connection;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -66,9 +68,69 @@ fn copy_tree(source: &Path, target: &Path) {
     }
 }
 
+fn describe_checkpoint(dir: &Path, phase: &str) {
+    let checkpoint = checkpoint(dir);
+    for name in ["current.json", "previous.json"] {
+        let Ok(bytes) = fs::read(checkpoint.join(name)) else {
+            println!("{phase}: {name} absent");
+            continue;
+        };
+        let pointer: Value = serde_json::from_slice(&bytes).unwrap();
+        let root = &pointer["active_root"];
+        let path = root["path"].as_str().unwrap();
+        let actual = fs::read(checkpoint.join(path))
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+            .unwrap_or_else(|error| error.to_string());
+        println!(
+            "{phase}: {name} selects {} {path} at sequence {}; expected {}; observed {actual}",
+            pointer["mode"], pointer["snapshot_sequence"], root["sha256"]
+        );
+    }
+}
+
 fn commit_checkpoint(dir: &Path, message: &str) {
+    describe_checkpoint(dir, message);
     ok(git(dir, &["add", "--", ".beads/checkpoint"]));
     ok(git(dir, &["commit", "-m", message]));
+    ok(git(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--quiet",
+            "HEAD",
+            "--",
+            ".beads/checkpoint",
+        ],
+    ));
+
+    // Verify the committed index bytes in a fresh directory, so an artifact
+    // omitted from Git cannot silently enter a positive resolver fixture.
+    let snapshot = tempfile::tempdir().unwrap();
+    let prefix = format!(
+        "--prefix={}/",
+        snapshot.path().to_string_lossy().replace('\\', "/")
+    );
+    ok(git(dir, &["checkout-index", "--all", &prefix]));
+    let committed = checkpoint(snapshot.path());
+    for name in ["current.json", "previous.json"] {
+        let path = committed.join(name);
+        if name == "previous.json" && !checkpoint(dir).join(name).exists() {
+            assert!(
+                !path.exists(),
+                "{message}: committed an unexpected retained pointer"
+            );
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap_or_else(|error| {
+            panic!("{message}: committed pointer {name} is missing: {error}")
+        });
+        let pointer: Value = serde_json::from_slice(&bytes).unwrap();
+        let generation = pointer["generation_id"].as_str().unwrap();
+        verify_restore_source(&path, generation).unwrap_or_else(|error| {
+            panic!("{message}: committed pointer {name} does not verify: {error}")
+        });
+    }
 }
 
 struct Conflict {
@@ -188,6 +250,7 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
     copy_tree(&checkpoint(peer.path()), &checkpoint(local.path()));
     commit_checkpoint(local.path(), "peer restore and comment");
     ok(git(local.path(), &["switch", "main"]));
+    describe_checkpoint(local.path(), "after returning to the local branch");
     let output = ok(bead(
         local.path(),
         &[
@@ -201,6 +264,7 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
     ));
     let claim: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(claim["bead_id"], physical);
+    describe_checkpoint(local.path(), "after native claim");
     if release_claim {
         let token = claim["lease"]["fencing_token"]
             .as_i64()
@@ -219,10 +283,12 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
                 &token,
             ],
         ));
+        describe_checkpoint(local.path(), "after native hold");
         ok(bead(
             local.path(),
             &["release", &physical, "--fencing-token", &token],
         ));
+        describe_checkpoint(local.path(), "after native release");
     }
     commit_checkpoint(local.path(), "independent leased claim");
     let incoming = if mode == FixtureMode::Reverse {
