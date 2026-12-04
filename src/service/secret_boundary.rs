@@ -350,21 +350,30 @@ fn recovery_rule_ids(conn: &Connection) -> Vec<String> {
 /// available for diagnosis, but its hold survives restart and rolls back with
 /// a failed import. Neither matched values nor diagnostic paths are stored.
 pub(crate) fn quarantine_recovery(conn: &Connection) -> Result<()> {
+    let checkpoint = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .and_then(|path| Path::new(path).parent())
+        .filter(|parent| parent.file_name().is_some_and(|name| name == ".beads"))
+        .map(|parent| parent.join("checkpoint"))
+        .filter(|checkpoint| checkpoint.exists());
+    quarantine_recovery_with_retained(conn, checkpoint.as_deref())
+}
+
+/// Inspect recovered live rows and each retained checkpoint view. A Git
+/// resolver supplies the verified closures of both sides because its working
+/// files still carry markers and cannot describe any retained generation.
+pub(crate) fn quarantine_recovery_with_retained<'a>(
+    conn: &Connection,
+    checkpoints: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
     let config = policy(conn)?;
     let mut findings = super::secret_diagnostics::scan_live_findings(conn)?;
     let mut incomplete = false;
-    if let Some(path) = conn.path().filter(|path| !path.is_empty()) {
-        if let Some(parent) = Path::new(path)
-            .parent()
-            .filter(|parent| parent.file_name().is_some_and(|name| name == ".beads"))
-        {
-            let checkpoint = parent.join("checkpoint");
-            if checkpoint.exists() {
-                match super::secret_diagnostics::scan_recovery_artifact(&checkpoint) {
-                    Ok(report) => findings.extend(report.findings),
-                    Err(_) => incomplete = true,
-                }
-            }
+    for checkpoint in checkpoints {
+        match super::secret_diagnostics::scan_recovery_artifact(checkpoint) {
+            Ok(report) => findings.extend(report.findings),
+            Err(_) => incomplete = true,
         }
     }
     let blocking = findings

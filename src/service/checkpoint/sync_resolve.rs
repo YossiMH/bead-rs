@@ -883,6 +883,18 @@ pub fn resolve_conflicts(
     report.incoming_generation = Some(incoming.generation_id.clone());
     report.restored_side = Some(incoming.side.clone());
     let staged = stage_candidate(&incoming, &checkpoint_dir)?;
+    let incoming_checkpoint = staged.path().join("checkpoint");
+    let staged_local = local
+        .map(|candidate| stage_candidate(candidate, &checkpoint_dir))
+        .transpose()?;
+    // A marker-filled worktree supplies no trustworthy scan coverage. Scan
+    // both authenticated sides, including their previous generations. If
+    // the local side could not be proved, its ordinary scan still fails closed.
+    let local_checkpoint = staged_local.as_ref().map_or_else(
+        || checkpoint_dir.clone(),
+        |stage| stage.path().join("checkpoint"),
+    );
+    let retained = [incoming_checkpoint.as_path(), local_checkpoint.as_path()];
     candidate_removals(&incoming, &checkpoint_dir)?;
     let working_snapshot = (!dry_run)
         .then(|| snapshot_checkpoint(&checkpoint_dir))
@@ -899,17 +911,16 @@ pub fn resolve_conflicts(
     };
     match verdict.relationship {
         crate::service::reconcile::SyncRelationship::RemoteAdvanced => {
-            // Holding variant: this run already owns the publication lock,
-            // and the public entry's own acquisition would deadlock
-            // against it on a second file description.
-            let result = crate::service::reconcile::reconcile_checkpoint_holding(
+            // The same native merge used by reconcile, under the verdict
+            // and publication lock already held by this command.
+            let result = super::import_resolved_checkpoint_holding(
                 &publication,
                 store,
-                staged.path(),
+                &incoming_checkpoint,
                 actor,
                 dry_run,
-            )
-            .map_err(|e| anyhow!("{}", e))?;
+                &retained,
+            )?;
             report.reconciled = Some(serde_json::json!({
                 "issues_inserted": result.inserted,
                 "issues_updated": result.updated,
@@ -926,10 +937,9 @@ pub fn resolve_conflicts(
                 )));
             }
             let mut local_roots = Vec::new();
-            if let Some(local) = local {
-                let staged_local = stage_candidate(local, &checkpoint_dir)?;
+            if staged_local.is_some() {
                 for name in ["current.json", "previous.json"] {
-                    let path = staged_local.path().join("checkpoint").join(name);
+                    let path = local_checkpoint.join(name);
                     if path.is_file() {
                         let pointer = read_restore_pointer(&path)?;
                         verify_restore_source(&path, &pointer.generation_id)?;
@@ -959,10 +969,11 @@ pub fn resolve_conflicts(
             let imported = import_conflict_branch(
                 &publication,
                 store,
-                &staged.path().join("checkpoint"),
+                &incoming_checkpoint,
                 actor,
                 dry_run,
                 &local_roots,
+                &retained,
             )?;
             report.branch_imported = Some(serde_json::json!({
                 "events_imported": imported.events_imported,
@@ -1278,13 +1289,14 @@ fn restored_comment(
 /// The publication lock arrives as a parameter because the only caller,
 /// [`resolve_conflicts`], already holds it across the whole recovery; a
 /// nested acquisition on a second file description would self-deadlock.
-pub fn import_conflict_branch(
+fn import_conflict_branch(
     _publication: &CheckpointPublicationLock,
     store: &mut SqliteStore,
     source: &Path,
     actor: &str,
     dry_run: bool,
     local_roots: &[(String, i64, String)],
+    retained: &[&Path],
 ) -> Result<RestoredBranchReport> {
     validate_restore_actor(actor)?;
     let source_pointer = source.join("current.json");
@@ -1517,7 +1529,10 @@ pub fn import_conflict_branch(
         "UPDATE events SET detail = ?1 WHERE sequence = ?2",
         params![extensions.to_string(), sequence],
     )?;
-    crate::service::secret_boundary::quarantine_recovery(&tx)?;
+    crate::service::secret_boundary::quarantine_recovery_with_retained(
+        &tx,
+        retained.iter().copied(),
+    )?;
     if dry_run {
         tx.rollback()?;
     } else {

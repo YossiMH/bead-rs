@@ -1902,27 +1902,19 @@ pub fn import_forensic_checkpoint(
     actor: &str,
     dry_run: bool,
 ) -> Result<FullImportResult> {
-    let publication_lock = if dry_run {
+    let _publication_lock = if dry_run {
         None
     } else {
         acquire_store_checkpoint_publication_lock(store)?
     };
-    import_forensic_checkpoint_with_lock(
-        store,
-        input_path,
-        profile,
-        mode,
-        actor,
-        dry_run,
-        publication_lock.as_ref(),
-    )
+    import_forensic_checkpoint_with_lock(store, input_path, profile, mode, actor, dry_run, None)
 }
 
 /// Run forensic recovery while the caller already holds the destination
 /// checkpoint publication lock. `sync reconcile` uses this entry after it
 /// classifies the remote generation under the same lock.
 pub(crate) fn import_forensic_checkpoint_holding(
-    publication_lock: &CheckpointPublicationLock,
+    _publication_lock: &CheckpointPublicationLock,
     store: &mut SqliteStore,
     input_path: &Path,
     profile: &str,
@@ -1930,14 +1922,25 @@ pub(crate) fn import_forensic_checkpoint_holding(
     actor: &str,
     dry_run: bool,
 ) -> Result<FullImportResult> {
+    import_forensic_checkpoint_with_lock(store, input_path, profile, mode, actor, dry_run, None)
+}
+
+fn import_resolved_checkpoint_holding(
+    _publication_lock: &CheckpointPublicationLock,
+    store: &mut SqliteStore,
+    input_path: &Path,
+    actor: &str,
+    dry_run: bool,
+    retained: &[&Path],
+) -> Result<FullImportResult> {
     import_forensic_checkpoint_with_lock(
         store,
         input_path,
-        profile,
-        mode,
+        "native-v1",
+        ImportMode::Merge,
         actor,
         dry_run,
-        Some(publication_lock),
+        Some(retained),
     )
 }
 
@@ -1948,7 +1951,7 @@ fn import_forensic_checkpoint_with_lock(
     mode: ImportMode,
     actor: &str,
     dry_run: bool,
-    _publication_lock: Option<&CheckpointPublicationLock>,
+    retained: Option<&[&Path]>,
 ) -> Result<FullImportResult> {
     validate_restore_actor(actor)?;
     let (staging, loss_report) = if profile == "native-v1" {
@@ -1996,7 +1999,7 @@ fn import_forensic_checkpoint_with_lock(
         ImportMode::RestoreIntoEmpty => {
             execute_restore_into_empty(store, &staging, actor, false, false)?
         }
-        ImportMode::Merge => execute_merge(store, &staging, actor)?,
+        ImportMode::Merge => execute_merge(store, &staging, actor, retained)?,
     };
 
     // Get the import result
@@ -5256,6 +5259,7 @@ fn execute_merge(
     store: &mut SqliteStore,
     staging: &ForensicStaging,
     actor: &str,
+    retained_checkpoints: Option<&[&Path]>,
 ) -> Result<ImportCounts> {
     let conn = store.conn();
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -5295,7 +5299,14 @@ fn execute_merge(
     let receipt = create_merge_receipt(&tx, staging, actor, activation_sequence)?;
 
     // Commit transaction
-    crate::service::secret_boundary::quarantine_recovery(&tx)?;
+    if let Some(retained) = retained_checkpoints {
+        crate::service::secret_boundary::quarantine_recovery_with_retained(
+            &tx,
+            retained.iter().copied(),
+        )?;
+    } else {
+        crate::service::secret_boundary::quarantine_recovery(&tx)?;
+    }
     tx.commit()?;
 
     eprintln!(

@@ -655,8 +655,12 @@ fn remote_advanced_commit_can_resume_after_pointer_publication_failure() {
 
     let first = bead(dir, &["sync", "resolve", "--actor", "reviewer"]);
     assert!(!first.status.success());
-    assert!(String::from_utf8_lossy(&first.stderr)
-        .contains("Merge committed, but checkpoint publication failed"));
+    let failure = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        failure.contains("Merge committed, but checkpoint publication failed"),
+        "{failure}"
+    );
+    assert!(!failure.contains("secret_quarantined"), "{failure}");
     assert_eq!(fs::read(&current).unwrap(), pointers_before);
     assert_eq!(fs::read(dir.join(".git/index")).unwrap(), index_before);
     let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
