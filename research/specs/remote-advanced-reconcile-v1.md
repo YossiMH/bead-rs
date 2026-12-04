@@ -236,6 +236,27 @@ forked identities provides a distributed claim lock.
   `covered-ahead-integrity-failure` remains an integrity failure exactly as
   before, with the failed qualifier named.
 
+## Git conflicts on native checkpoint sets
+
+`bead sync resolve` MUST verify the complete Set v2 closure selected by the
+incoming index side, including a retained previous generation when present.
+The resolver MUST validate and reconcile against an isolated checkpoint view.
+Dry-run and apply MUST classify the same history and reject the same input.
+A rejected reconciliation MUST leave the working pointer and Git index intact.
+
+A same-UUID divergence may admit a verified administrative restore followed
+by one root comment on an existing issue when the restore attests the exact
+shared generation, the source receipt matches the restore event, and the
+target has neither a divergent event on that issue nor a colliding comment
+identity. The resolver imports only that comment row and records the incoming
+event suffix under a derived branch origin. Its merge proof MUST retain the
+original event identities and source hashes, and the exact source restore
+receipt without assigning its source-local event number to a local event.
+Local issue data, assignments, claims, lease credentials and resource locks
+remain unchanged. Repeating the same verified import MUST be idempotent.
+This case grants no authority to import foreign leases or other divergent
+mutations of existing issues.
+
 ## Conformance scenarios
 
 1. **Pull produces remote-advanced.** Two clones share one store UUID; the

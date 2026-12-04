@@ -250,6 +250,19 @@ fn verify_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<(), 
         .get("mode")
         .and_then(|v| v.as_str())
         .ok_or("pointer declares no mode")?;
+    if mode == "set-v2" {
+        let staging = stage_candidate(candidate, checkpoint_dir).map_err(|e| e.to_string())?;
+        let staged = staging.path().join("checkpoint");
+        for name in ["current.json", "previous.json"] {
+            let path = staged.join(name);
+            if name == "previous.json" && !path.exists() {
+                continue;
+            }
+            let pointer = read_restore_pointer(&path).map_err(|e| e.to_string())?;
+            verify_restore_source(&path, &pointer.generation_id).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
     if mode != "monolithic" && mode != "sharded" {
         return Err(format!("unsupported pointer mode: {}", mode));
     }
@@ -400,26 +413,76 @@ fn verified_candidates(
     candidates
 }
 
+/// Build a checkpoint view without touching the working pointers.
+fn stage_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<tempfile::TempDir> {
+    let temporary = tempfile::Builder::new()
+        .prefix("bead-sync-resolve-")
+        .tempdir()?;
+    let staged = temporary.path().join("checkpoint");
+    std::fs::create_dir(&staged)?;
+    let mut paths = enumerate_generation_objects(checkpoint_dir)?;
+    paths.extend(["current.json", "previous.json", "forensic.jsonl"].map(str::to_owned));
+    for relative in paths {
+        let source = checkpoint_dir.join(&relative);
+        if !source.is_file() || source.is_symlink() {
+            continue;
+        }
+        let target = staged.join(&relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, target)?;
+    }
+    apply_candidate(candidate, &staged)?;
+    Ok(temporary)
+}
+
 /// Apply the chosen candidate to the worktree checkpoint directory: write
 /// its blobs, remove the paths it deletes, and remove the pointer's
 /// tombstones. Returns checkpoint-relative deletions for staging.
 fn apply_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<Vec<String>> {
+    let allowed = |path: &str| {
+        matches!(path, "current.json" | "previous.json" | "forensic.jsonl")
+            || is_generation_object_path(path)
+    };
+    if candidate.files.iter().any(|(path, _)| !allowed(path))
+        || candidate.deleted.iter().any(|path| !allowed(path))
+    {
+        bail!("unexpected path in the conflicted checkpoint fileset");
+    }
+    let mut removals = candidate.deleted.clone();
+    if let Ok(pointer) = candidate.pointer() {
+        if let Some(deleted) = pointer.get("deleted_paths").and_then(|v| v.as_array()) {
+            for path in deleted.iter().filter_map(|v| v.as_str()) {
+                if !is_generation_object_path(path) {
+                    bail!("invalid checkpoint tombstone: {}", path);
+                }
+                if !removals.iter().any(|r| r == path) {
+                    removals.push(path.to_string());
+                }
+            }
+        }
+    }
+    for relative in candidate
+        .files
+        .iter()
+        .map(|(path, _)| path)
+        .chain(&removals)
+    {
+        let mut path = checkpoint_dir.to_path_buf();
+        for component in Path::new(relative).components() {
+            path.push(component);
+            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink()) {
+                bail!("checkpoint path contains a symlink: {}", relative);
+            }
+        }
+    }
     for (path, bytes) in &candidate.files {
         let target = checkpoint_dir.join(path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| anyhow!("{}: {}", parent.display(), e))?;
         }
         std::fs::write(&target, bytes).map_err(|e| anyhow!("{}: {}", target.display(), e))?;
-    }
-    let mut removals = candidate.deleted.clone();
-    if let Ok(pointer) = candidate.pointer() {
-        if let Some(deleted) = pointer.get("deleted_paths").and_then(|v| v.as_array()) {
-            for path in deleted.iter().filter_map(|v| v.as_str()) {
-                if !removals.iter().any(|r| r == path) {
-                    removals.push(path.to_string());
-                }
-            }
-        }
     }
     for path in &removals {
         let target = checkpoint_dir.join(path);
@@ -490,6 +553,7 @@ pub fn resolve_conflicts(
             c.generation_id == *generation && c.root_sha256 == *hash
         })
     };
+    let local = candidates.iter().find(|candidate| is_local(candidate));
     let incoming: Candidate = match candidates
         .iter()
         .filter(|c| !is_local(c))
@@ -519,20 +583,14 @@ pub fn resolve_conflicts(
         }
     };
     report.incoming_generation = Some(incoming.generation_id.clone());
-    if dry_run {
-        report.restored_side = Some(incoming.side.clone());
-        return Ok(report);
-    }
     report.restored_side = Some(incoming.side.clone());
-    let removals = apply_candidate(&incoming, &checkpoint_dir)?;
+    let staged = stage_candidate(&incoming, &checkpoint_dir)?;
 
-    // Merge the restored incoming side with the live store through the
-    // existing machinery: plain reconcile when the incoming stream is a
-    // verified superset, the divergent-branch import when the sides
-    // diverged, and a fail-closed integrity refusal for any other shape.
+    // Both modes reconcile the same isolated input. Only a successful live
+    // merge may replace the working checkpoint pointers.
     let verdict = {
         let conn = store.conn();
-        crate::service::reconcile::classify(conn, checkpoint_base)?
+        crate::service::reconcile::classify(conn, staged.path())?
     };
     match verdict.relationship {
         crate::service::reconcile::SyncRelationship::RemoteAdvanced => {
@@ -542,9 +600,9 @@ pub fn resolve_conflicts(
             let result = crate::service::reconcile::reconcile_checkpoint_holding(
                 &publication,
                 store,
-                checkpoint_base,
+                staged.path(),
                 actor,
-                false,
+                dry_run,
             )
             .map_err(|e| anyhow!("{}", e))?;
             report.reconciled = Some(serde_json::json!({
@@ -562,7 +620,47 @@ pub fn resolve_conflicts(
                     qualifier
                 )));
             }
-            let imported = import_conflict_branch(&publication, store, &checkpoint_dir, actor)?;
+            let mut local_roots = Vec::new();
+            if let Some(local) = local {
+                let staged_local = stage_candidate(local, &checkpoint_dir)?;
+                for name in ["current.json", "previous.json"] {
+                    let path = staged_local.path().join("checkpoint").join(name);
+                    if path.is_file() {
+                        let pointer = read_restore_pointer(&path)?;
+                        verify_restore_source(&path, &pointer.generation_id)?;
+                        local_roots.push((
+                            pointer.store_uuid,
+                            pointer.snapshot_sequence,
+                            pointer.active_root.sha256,
+                        ));
+                    }
+                }
+            }
+            // More than one local mutation can rotate the shared ancestor
+            // out of the current and previous pointers. Git's stage-one
+            // current pointer still records the immutable common generation.
+            if let Some((_, oid, _)) = entries
+                .iter()
+                .find(|(path, _, stage)| *stage == 1 && path == ".beads/checkpoint/current.json")
+            {
+                let bytes = blob_bytes(workspace_root, oid).map_err(|e| anyhow!(e))?;
+                let ancestor: RestorePointer = serde_json::from_slice(&bytes)?;
+                if ancestor.schema_version == 1 && !ancestor.store_uuid.is_empty() {
+                    local_roots.push((
+                        ancestor.store_uuid,
+                        ancestor.snapshot_sequence,
+                        ancestor.active_root.sha256,
+                    ));
+                }
+            }
+            let imported = import_conflict_branch(
+                &publication,
+                store,
+                &staged.path().join("checkpoint"),
+                actor,
+                dry_run,
+                &local_roots,
+            )?;
             report.branch_imported = Some(serde_json::json!({
                 "events_imported": imported.events_imported,
                 "issues_inserted": imported.issues_inserted,
@@ -580,6 +678,11 @@ pub fn resolve_conflicts(
         }
     }
 
+    if dry_run {
+        return Ok(report);
+    }
+    let removals = apply_candidate(&incoming, &checkpoint_dir)?;
+
     // Republish when the merge left the checkpoint behind (automatic
     // publication already covered it otherwise), then stage exactly the
     // verified fileset so `git rebase --continue` or `git commit` proceeds.
@@ -587,7 +690,9 @@ pub fn resolve_conflicts(
         let conn = store.conn();
         crate::service::reconcile::classify(conn, checkpoint_base)?
     };
-    if after.relationship == crate::service::reconcile::SyncRelationship::Behind {
+    if report.branch_imported.is_some()
+        || after.relationship == crate::service::reconcile::SyncRelationship::Behind
+    {
         let config = crate::service::load_checkpoint_config(checkpoint_base)?;
         super::publish_forensic_checkpoint_holding(&publication, store, &config, checkpoint_base)?;
     }
@@ -651,6 +756,165 @@ fn fileset_deleted(checkpoint_dir: &Path) -> Result<Vec<String>> {
     Ok(deleted.into_iter().collect())
 }
 
+/// A verified recovery event followed by one comment can be replayed without
+/// importing the peer's issue rows or touching leases in the live store.
+fn restored_comment(
+    tx: &Transaction,
+    staging: &ForensicStaging,
+    live: &[EventRecord],
+    boundary: i64,
+    local_roots: &[(String, i64, String)],
+) -> Result<Option<(Issue, SerializedReceipt)>> {
+    let mut suffix = staging
+        .events
+        .iter()
+        .filter(|e| e.origin_event_sequence >= boundary);
+    let (Some(restore), Some(added), None) = (suffix.next(), suffix.next(), suffix.next()) else {
+        return Ok(None);
+    };
+    if restore.kind != "checkpoint_restored"
+        || restore.issue_id.is_some()
+        || added.kind != "comment_added"
+    {
+        return Ok(None);
+    }
+    let root = restore.detail["source_root_sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing restore source root"))?;
+    let source_sequence = restore.detail["snapshot_sequence"].as_i64();
+    let restore_origin = format!("local-{}", restore.origin_event_sequence);
+    let receipts: Vec<_> = staging
+        .receipts
+        .iter()
+        .filter(|receipt| {
+            receipt.kind == "restore"
+                && receipt.result == "success"
+                && receipt.source_store_uuid == staging.store_uuid
+                && receipt.target_store_uuid == staging.store_uuid
+                && receipt.source_root_sha256 == root
+                && restore.actor.as_deref() == Some(receipt.actor.as_str())
+                && receipt.summary_event_identity.as_deref() == Some(restore_origin.as_str())
+                && restore.detail["issues_restored"].as_i64() == Some(receipt.counts.issues)
+                && restore.detail["events_restored"].as_i64() == Some(receipt.counts.events)
+                && restore.detail["provenance_receipts_restored"].as_i64()
+                    == Some(receipt.counts.provenance_receipts)
+        })
+        .collect();
+    let [receipt] = receipts.as_slice() else {
+        bail!("Conflict branch recovery event requires exactly one matching restore receipt");
+    };
+    let receipt_fields = [
+        &receipt.receipt_id,
+        &receipt.kind,
+        &receipt.source_root_sha256,
+        &receipt.actor,
+        &receipt.created_at,
+        &receipt.result,
+    ];
+    let mut receipt_hasher = Sha256::new();
+    for field in receipt_fields {
+        receipt_hasher.update(field);
+    }
+    if source_sequence != Some(boundary - 1)
+        || !local_roots.iter().any(|(uuid, sequence, hash)| {
+            uuid == &staging.store_uuid && Some(*sequence) == source_sequence && hash == root
+        })
+        || receipt.counts.events != boundary - 1
+        || restore.detail["source_store_uuid"].as_str() != Some(staging.store_uuid.as_str())
+        || !restore.detail["replaced_non_empty_target"].is_boolean()
+        || root.len() != 64
+        || !root.bytes().all(|b| b.is_ascii_hexdigit())
+        || format!("{:x}", receipt_hasher.finalize()) != receipt.receipt_sha256
+    {
+        bail!("Conflict branch restore does not attest the verified shared prefix");
+    }
+
+    let id = added
+        .issue_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("Conflict branch comment has no issue"))?;
+    let comment_id = added.detail["comment_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Conflict branch comment has no ID"))?;
+    if !added.detail["reply_to_id"].is_null() {
+        bail!("Conflict branch recovery only supports a root comment");
+    }
+    if live
+        .iter()
+        .filter(|event| event.issue_id.as_deref() == Some(id))
+        .any(|event| {
+            !staging.events.iter().any(|source| {
+                source.origin_store_uuid == event.origin_store_uuid
+                    && source.origin_event_sequence == event.origin_event_sequence
+                    && crate::service::reconcile::public_content_matches(event, source)
+            })
+        })
+    {
+        bail!(
+            "Conflict branch comment overlaps a locally changed issue: {}",
+            id
+        );
+    }
+    let mut issue = staging
+        .issues
+        .iter()
+        .find(|issue| issue.id == id)
+        .cloned()
+        .ok_or_else(|| anyhow!("Conflict branch comment refers to a missing source issue"))?;
+    let live_revision: Option<i64> = tx
+        .query_row("SELECT revision FROM issues WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if live_revision.is_none() || live_revision != issue.revision {
+        bail!(
+            "Conflict branch comment does not match the live issue revision: {}",
+            id
+        );
+    }
+    let comments = issue
+        .extensions
+        .get("comments")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("Conflict branch comment is absent from its source issue"))?;
+    let comments: Vec<_> = comments
+        .iter()
+        .filter(|comment| comment["id"].as_str() == Some(comment_id))
+        .collect();
+    let [comment] = comments.as_slice() else {
+        bail!("Conflict branch source must have exactly one matching comment");
+    };
+    let known_comment_fields = |name: &str| {
+        matches!(
+            name,
+            "id" | "author" | "body" | "reply_to_id" | "resolution_state" | "created_at"
+        )
+    };
+    if !comment
+        .as_object()
+        .is_some_and(|fields| fields.keys().all(|key| known_comment_fields(key)))
+        || comment["author"].as_str() != added.actor.as_deref()
+        || !comment["reply_to_id"].is_null()
+        || comment["resolution_state"].as_str() != Some("unresolved")
+    {
+        bail!("Conflict branch comment content disagrees with its creation event");
+    }
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM comments WHERE id = ?1)",
+        [comment_id],
+        |row| row.get(0),
+    )?;
+    if exists {
+        bail!(
+            "Conflict branch comment ID already exists in the live store: {}",
+            comment_id
+        );
+    }
+    let comment = serde_json::json!([comment]);
+    issue.extensions.insert("comments".to_string(), comment);
+    Ok(Some((issue, (*receipt).clone())))
+}
+
 /// The divergent-branch import for a resolved conflict: the restored
 /// branch machinery of [`restored_branch::import_restored_branch`], with
 /// the boundary derived from the first wire identity the incoming stream
@@ -668,6 +932,8 @@ pub fn import_conflict_branch(
     store: &mut SqliteStore,
     source: &Path,
     actor: &str,
+    dry_run: bool,
+    local_roots: &[(String, i64, String)],
 ) -> Result<RestoredBranchReport> {
     validate_restore_actor(actor)?;
     let mut staging = stage_checkpoint_set(source)?;
@@ -740,7 +1006,7 @@ pub fn import_conflict_branch(
         events_imported: 0,
         issues_inserted: 0,
         existing_issues_preserved: 0,
-        dry_run: false,
+        dry_run,
         already_merged: false,
         receipt_id: receipt_id.clone(),
     };
@@ -773,11 +1039,13 @@ pub fn import_conflict_branch(
             bail!("Conflict branch requires attempt outcomes already present identically in the target");
         }
     }
+    let replay = restored_comment(&tx, &staging, &live, boundary, local_roots)?;
     let mut new_ids = HashSet::new();
     for event in staging
         .events
         .iter()
         .filter(|event| event.origin_event_sequence >= boundary)
+        .filter(|_| replay.is_none())
     {
         let id = event
             .issue_id
@@ -826,10 +1094,15 @@ pub fn import_conflict_branch(
         .events
         .retain(|event| event.origin_event_sequence >= boundary);
     for event in &mut staging.events {
-        let origin = serde_json::json!({
+        let mut origin = serde_json::json!({
             "origin_store_uuid": event.origin_store_uuid,
             "origin_event_sequence": event.origin_event_sequence,
         });
+        if replay.is_some() {
+            origin["source_root_sha256"] = serde_json::json!(staging.input_hash);
+            origin["source_event_sha256"] =
+                serde_json::json!(format!("{:x}", Sha256::digest(serde_json::to_vec(event)?)));
+        }
         if event
             .extensions
             .insert(EVENT_ORIGIN_EXTENSION.to_owned(), origin)
@@ -846,11 +1119,22 @@ pub fn import_conflict_branch(
     report.issues_inserted = import_issues(&tx, &staging)?;
     import_dependencies(&tx, &staging)?;
     import_labels(&tx, &staging)?;
+    if let Some((issue, source_receipt)) = &replay {
+        import_comments(&tx, issue)?;
+        // Preserve the source receipt under this merge's proof. Its local
+        // summary sequence names an event in the original branch, not ours.
+        staging
+            .receipts
+            .retain(|receipt| receipt.receipt_id != source_receipt.receipt_id);
+    }
     import_events(&tx, &staging)?;
     import_receipts(&tx, &staging)?;
     reject_live_tombstoned_findings(&tx)?;
     report.events_imported = staging.events.len();
-    let proof = serde_json::to_value(&report)?;
+    let mut proof = serde_json::to_value(&report)?;
+    if let Some((_, source_receipt)) = replay {
+        proof["source_restore_receipt"] = serde_json::to_value(source_receipt)?;
+    }
     let sequence = create_merge_summary(&tx, &staging, actor)?;
     let receipt = create_merge_receipt(&tx, &staging, actor, sequence)?;
     let extensions = serde_json::json!({ RECEIPT_EXTENSION: proof });
@@ -879,6 +1163,10 @@ pub fn import_conflict_branch(
         params![extensions.to_string(), sequence],
     )?;
     crate::service::secret_boundary::quarantine_recovery(&tx)?;
-    tx.commit()?;
+    if dry_run {
+        tx.rollback()?;
+    } else {
+        tx.commit()?;
+    }
     Ok(report)
 }

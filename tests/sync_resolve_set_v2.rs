@@ -1,0 +1,354 @@
+//! The R027 Git conflict recovery path on the native checkpoint set format.
+
+use rusqlite::Connection;
+use serde_json::Value;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+fn bead(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_bead"))
+        .current_dir(dir)
+        .env("BEAD_ORG_SECRET_SCANNER", "off")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ok(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn git(dir: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=Test Operator",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn checkpoint(dir: &Path) -> std::path::PathBuf {
+    dir.join(".beads/checkpoint")
+}
+
+fn pointer(dir: &Path) -> Value {
+    serde_json::from_slice(&fs::read(checkpoint(dir).join("current.json")).unwrap()).unwrap()
+}
+
+fn copy_tree(source: &Path, target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
+fn commit_checkpoint(dir: &Path, message: &str) {
+    ok(git(dir, &["add", "--", ".beads/checkpoint"]));
+    ok(git(dir, &["commit", "-m", message]));
+}
+
+struct Conflict {
+    local: TempDir,
+    physical: String,
+    target: String,
+    comment: String,
+    peer_root_path: String,
+    peer_root_sha: String,
+    boundary: i64,
+}
+
+const BODY: &str = "The original finished at split search and did not produce a kit.";
+
+fn conflict(same_issue: bool, release_claim: bool) -> Conflict {
+    let local = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    ok(bead(local.path(), &["init", "--prefix", "trial"]));
+    let physical = ok(bead(
+        local.path(),
+        &["create", "--title", "Physical test plan", "--priority", "0"],
+    ));
+    let model = ok(bead(
+        local.path(),
+        &["create", "--title", "Original model test"],
+    ));
+    let base = pointer(local.path());
+    assert_eq!(base["mode"], "set-v2");
+    let boundary = base["snapshot_sequence"].as_i64().unwrap() + 1;
+    ok(git(local.path(), &["init", "--initial-branch=main"]));
+    commit_checkpoint(local.path(), "shared verified checkpoint");
+
+    ok(bead(
+        peer.path(),
+        &[
+            "restore",
+            "--source",
+            checkpoint(local.path()).to_str().unwrap(),
+            "--generation",
+            base["generation_id"].as_str().unwrap(),
+            "--actor",
+            "peer-operator",
+            "--prefix",
+            "trial",
+        ],
+    ));
+    let target = if same_issue { physical.clone() } else { model };
+    let comment = ok(bead(
+        peer.path(),
+        &[
+            "comment",
+            "create",
+            &target,
+            "--body",
+            BODY,
+            "--actor",
+            "peer-operator",
+        ],
+    ));
+    let peer_pointer = pointer(peer.path());
+
+    ok(git(local.path(), &["switch", "-c", "peer"]));
+    copy_tree(&checkpoint(peer.path()), &checkpoint(local.path()));
+    commit_checkpoint(local.path(), "peer restore and comment");
+    ok(git(local.path(), &["switch", "main"]));
+    let output = ok(bead(
+        local.path(),
+        &[
+            "claim",
+            "--assignee",
+            "local-operator",
+            "--lease-ttl",
+            "3600",
+            "--json",
+        ],
+    ));
+    let claim: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(claim["id"], physical);
+    if release_claim {
+        let token = claim["lease"]["fencing_token"]
+            .as_i64()
+            .unwrap()
+            .to_string();
+        ok(bead(
+            local.path(),
+            &[
+                "update",
+                &physical,
+                "--notes",
+                "Hold recorded by the local claimant",
+                "--fencing-token",
+                &token,
+            ],
+        ));
+        ok(bead(
+            local.path(),
+            &["release", &physical, "--fencing-token", &token],
+        ));
+    }
+    commit_checkpoint(local.path(), "independent leased claim");
+    let merged = git(local.path(), &["merge", "--no-commit", "peer"]);
+    assert_eq!(merged.status.code(), Some(1));
+    assert!(
+        ok(git(
+            local.path(),
+            &["ls-files", "-u", "--", ".beads/checkpoint/current.json"]
+        ))
+        .lines()
+        .count()
+            >= 2
+    );
+    Conflict {
+        local,
+        physical,
+        target,
+        comment,
+        boundary,
+        peer_root_path: peer_pointer["active_root"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        peer_root_sha: peer_pointer["active_root"]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    }
+}
+
+fn lease(db: &Connection, issue: &str) -> (String, i64, String) {
+    db.query_row(
+        "SELECT assignee,fencing_token,expires_at FROM leases WHERE issue_id=?1",
+        [issue],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn max_event(db: &Connection) -> i64 {
+    db.query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
+    let c = conflict(false, false);
+    let dir = c.local.path();
+    let current = checkpoint(dir).join("current.json");
+    let pointers_before = fs::read(&current).unwrap();
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let lease_before = lease(&db, &c.physical);
+    let events_before = max_event(&db);
+    ok(bead(
+        dir,
+        &["sync", "resolve", "--actor", "reviewer", "--dry-run"],
+    ));
+    assert_eq!(fs::read(&current).unwrap(), pointers_before);
+    assert_eq!(max_event(&db), events_before);
+    assert_eq!(lease(&db, &c.physical), lease_before);
+
+    ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    assert_eq!(lease(&db, &c.physical), lease_before);
+    let stored: (String, String, String) = db
+        .query_row(
+            "SELECT issue_id,author,body FROM comments WHERE id=?1",
+            [&c.comment],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (c.target.clone(), "peer-operator".into(), BODY.into())
+    );
+    let origin: (String, String) = db.query_row(
+        "SELECT origin_store_uuid,extensions_json FROM events WHERE issue_id=?1 AND kind='comment_added'",
+        [&c.target], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    let proof: Value = serde_json::from_str(&origin.1).unwrap();
+    assert_ne!(
+        origin.0,
+        proof["restored_branch_origin"]["origin_store_uuid"]
+    );
+    assert_eq!(
+        proof["restored_branch_origin"]["origin_event_sequence"],
+        c.boundary + 1
+    );
+    assert_eq!(
+        proof["restored_branch_origin"]["source_root_sha256"],
+        c.peer_root_sha
+    );
+    let after = max_event(&db);
+    assert!(after > events_before);
+    assert_eq!(pointer(dir)["mode"], "set-v2");
+    ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    assert_eq!(max_event(&db), after);
+}
+
+#[test]
+fn comment_import_preserves_a_completed_claim_hold_and_release() {
+    let c = conflict(false, true);
+    let dir = c.local.path();
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let local_history = || {
+        let mut q = db.prepare("SELECT origin_store_uuid,origin_event_sequence,kind,detail FROM events WHERE issue_id=?1 ORDER BY sequence").unwrap();
+        q.query_map([&c.physical], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let before = local_history();
+    assert!(before.iter().any(|(_, _, kind, _)| kind == "claimed"));
+    assert_eq!(before.last().unwrap().2, "released");
+    ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
+    assert_eq!(local_history(), before);
+    let state: (String, String, i64) = db.query_row(
+        "SELECT base_status,notes,(SELECT COUNT(*) FROM leases WHERE issue_id=?1) FROM issues WHERE id=?1",
+        [&c.physical], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!(
+        state,
+        (
+            "open".into(),
+            "Hold recorded by the local claimant".into(),
+            0
+        )
+    );
+    let comment: String = db
+        .query_row("SELECT body FROM comments WHERE id=?1", [&c.comment], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(comment, BODY);
+}
+
+#[test]
+fn same_issue_conflict_refuses_both_modes_without_touching_working_state() {
+    let c = conflict(true, false);
+    let dir = c.local.path();
+    let current = checkpoint(dir).join("current.json");
+    let before = fs::read(&current).unwrap();
+    let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
+    let saved = (max_event(&db), lease(&db, &c.physical));
+    for dry_run in [true, false] {
+        let mut args = vec!["sync", "resolve", "--actor", "reviewer"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let r = bead(dir, &args);
+        assert!(!r.status.success());
+        assert!(String::from_utf8_lossy(&r.stderr).contains("overlaps a locally changed issue"));
+        assert_eq!(fs::read(&current).unwrap(), before);
+        assert_eq!((max_event(&db), lease(&db, &c.physical)), saved);
+    }
+}
+
+#[test]
+fn missing_or_corrupt_set_v2_closure_is_rejected_in_preflight() {
+    let c = conflict(false, false);
+    let dir = c.local.path();
+    let checkpoint = checkpoint(dir);
+    let root = checkpoint.join(&c.peer_root_path);
+    let current = checkpoint.join("current.json");
+    let before = fs::read(&current).unwrap();
+    let full_manifest: Value = serde_json::from_slice(&fs::read(&root).unwrap()).unwrap();
+    let tail = checkpoint.join(full_manifest["tail"]["path"].as_str().unwrap());
+    fs::remove_file(&tail).unwrap();
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&tail, b"not the recorded event object\n").unwrap();
+        }
+        let r = bead(
+            dir,
+            &["sync", "resolve", "--actor", "reviewer", "--dry-run"],
+        );
+        assert!(!r.status.success());
+        assert_eq!(fs::read(&current).unwrap(), before);
+    }
+}
