@@ -124,6 +124,14 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
         local.path(),
         &["config", "--local", "core.autocrlf", "false"],
     ));
+    if matches!(mode, FixtureMode::SparseRestore | FixtureMode::Reverse) {
+        // These cases isolate receipt numbering and the unsupported inverse.
+        // The dedicated rename case sets up a paired native artifact separately.
+        ok(git(
+            local.path(),
+            &["config", "--local", "merge.renames", "false"],
+        ));
+    }
     commit_checkpoint(local.path(), "shared verified checkpoint");
 
     let local_checkpoint = checkpoint(local.path());
@@ -572,11 +580,7 @@ fn paired_rename_conflict_recovers_checked_native_manifests() {
         .spawn()
         .unwrap();
     let mut input = index.stdin.take().unwrap();
-    writeln!(
-        input,
-        "100644 {blob} 2\t{ours}\n100644 {blob} 3\t{theirs}"
-    )
-    .unwrap();
+    writeln!(input, "100644 {blob} 2\t{ours}\n100644 {blob} 3\t{theirs}").unwrap();
     drop(input);
     assert!(index.wait().unwrap().success());
 
@@ -597,7 +601,11 @@ fn paired_rename_conflict_recovers_checked_native_manifests() {
     fs::write(dir.join(&theirs), merged).unwrap();
     let resolved = ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
     let body: String = db
-        .query_row("SELECT body FROM comments WHERE id=?1", [&c.comment], |row| row.get(0))
+        .query_row(
+            "SELECT body FROM comments WHERE id=?1",
+            [&c.comment],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(body, BODY);
     let unresolved = ok(git(dir, &["ls-files", "-u", "--", ".beads/checkpoint"]));
@@ -731,8 +739,11 @@ fn incoming_existing_issue_claim_and_release_are_refused() {
     ] {
         let refused = bead(dir, &args);
         assert!(!refused.status.success());
-        assert!(String::from_utf8_lossy(&refused.stderr)
-            .contains("edits an existing issue or uses an unsupported event kind"));
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            error.contains("edits an existing issue or uses an unsupported event kind"),
+            "{error}"
+        );
         assert_eq!(max_event(&db), events);
         assert_eq!(fs::read(&current).unwrap(), before);
     }

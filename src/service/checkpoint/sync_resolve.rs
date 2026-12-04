@@ -591,8 +591,7 @@ fn recover_rename_conflict_roots(
         };
         let git_path = format!(".beads/checkpoint/{path}");
         let mut own_entries = entries.iter().filter(|(name, _, _)| name == &git_path);
-        let (Some((_, merged_oid, own_stage)), None) =
-            (own_entries.next(), own_entries.next())
+        let (Some((_, merged_oid, own_stage)), None) = (own_entries.next(), own_entries.next())
         else {
             continue;
         };
@@ -608,7 +607,12 @@ fn recover_rename_conflict_roots(
         let (Some((other_git_path, _, _)), None) = (partners.next(), partners.next()) else {
             continue;
         };
-        if entries.iter().filter(|(name, _, _)| name == other_git_path).count() != 1 {
+        if entries
+            .iter()
+            .filter(|(name, _, _)| name == other_git_path)
+            .count()
+            != 1
+        {
             continue;
         }
         let Some(other_path) = other_git_path.strip_prefix(".beads/checkpoint/") else {
@@ -632,16 +636,19 @@ fn recover_rename_conflict_roots(
         for pointer in ["current.json", "previous.json"] {
             if let Some(oid) = other_tree.get(pointer) {
                 let data = blob_bytes(workspace_root, oid).map_err(|error| anyhow!(error))?;
-                if let Some(root) = set_v2_selected_root(&data).filter(|root| root.path == other_path) {
+                if let Some(root) =
+                    set_v2_selected_root(&data).filter(|root| root.path == other_path)
+                {
                     other_root = Some(root);
                     break;
                 }
             }
         }
-        let Some(other_root) = other_root else { continue };
+        let Some(other_root) = other_root else {
+            continue;
+        };
         let original = blob_bytes(workspace_root, original_oid).map_err(|error| anyhow!(error))?;
-        let other =
-            blob_bytes(workspace_root, other_oid).map_err(|error| anyhow!(error))?;
+        let other = blob_bytes(workspace_root, other_oid).map_err(|error| anyhow!(error))?;
         if format!("{:x}", Sha256::digest(&original)) != root.sha256
             || format!("{:x}", Sha256::digest(&other)) != other_root.sha256
         {
@@ -1052,11 +1059,25 @@ fn stage_resolution(
     workspace_root: &Path,
     checkpoint_dir: &Path,
     removals: &[String],
+    unmerged: &[(String, String, i64)],
 ) -> Result<Vec<String>> {
     let staged = (|| -> Result<Vec<String>> {
         let present = fileset_present(checkpoint_dir)?;
         let mut deleted = fileset_deleted(checkpoint_dir)?;
         deleted.extend(removals.iter().cloned());
+        // Set v2 publishers prune unreferenced objects structurally instead
+        // of carrying tombstone arrays. If a pruned native object still has
+        // conflict-stage entries, stage just its observed deletion.
+        for (path, _, _) in unmerged {
+            if let Some(relative) = path.strip_prefix(".beads/checkpoint/") {
+                if is_generation_object_path(relative)
+                    && std::fs::symlink_metadata(checkpoint_dir.join(relative))
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    deleted.push(relative.to_owned());
+                }
+            }
+        }
         deleted.retain(|path| !present.contains(path));
         deleted.sort();
         deleted.dedup();
@@ -1157,6 +1178,7 @@ pub fn resolve_conflicts(
                     workspace_root,
                     &checkpoint_dir,
                     &incoming.deleted,
+                    &entries,
                 )?;
             }
             return Ok(report);
@@ -1390,7 +1412,13 @@ pub fn resolve_conflicts(
             bail!("Merge committed, but checkpoint publication failed: {error}. The working checkpoint was restored. Fix publication and rerun bead sync resolve.");
         }
     };
-    report.staged = stage_resolution(&publication, workspace_root, &checkpoint_dir, &removals)?;
+    report.staged = stage_resolution(
+        &publication,
+        workspace_root,
+        &checkpoint_dir,
+        &removals,
+        &entries,
+    )?;
     Ok(report)
 }
 
