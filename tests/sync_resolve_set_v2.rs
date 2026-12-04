@@ -91,6 +91,18 @@ fn describe_checkpoint(dir: &Path, phase: &str) {
 fn commit_checkpoint(dir: &Path, message: &str) {
     describe_checkpoint(dir, message);
     ok(git(dir, &["add", "--", ".beads/checkpoint"]));
+    let pointers: Vec<_> = [
+        ".beads/checkpoint/current.json",
+        ".beads/checkpoint/previous.json",
+    ]
+    .into_iter()
+    .filter(|path| dir.join(path).is_file())
+    .collect();
+    let mut args = vec!["add", "--renormalize", "--"];
+    args.extend(pointers.iter().copied());
+    // The ordinary add can leave a stale equal-size pointer on Windows.
+    // Force Git to read these tracked native pointers before committing.
+    ok(git(dir, &args));
     ok(git(dir, &["commit", "-m", message]));
     ok(git(
         dir,
@@ -103,6 +115,14 @@ fn commit_checkpoint(dir: &Path, message: &str) {
             ".beads/checkpoint",
         ],
     ));
+    for path in pointers {
+        let expected = ok(git(dir, &["hash-object", "--", path]));
+        let committed = ok(git(dir, &["rev-parse", &format!("HEAD:{path}")]));
+        assert_eq!(
+            committed, expected,
+            "{message}: staged pointer does not equal {path}"
+        );
+    }
 
     // Verify the committed index bytes in a fresh directory, so an artifact
     // omitted from Git cannot silently enter a positive resolver fixture.
@@ -353,6 +373,10 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
     let c = conflict(false, false);
     let dir = c.local.path();
     let current = checkpoint(dir).join("current.json");
+    let previous = checkpoint(dir).join("previous.json");
+    let incoming = git(dir, &["show", ":3:.beads/checkpoint/current.json"]);
+    assert!(incoming.status.success());
+    let incoming = incoming.stdout;
     let pointers_before = fs::read(&current).unwrap();
     let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
     let lease_before = lease(&db, &c.physical);
@@ -425,8 +449,12 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
     let after = max_event(&db);
     assert!(after > events_before);
     assert_eq!(pointer(dir)["mode"], "set-v2");
+    assert_eq!(fs::read(&previous).unwrap(), incoming);
+    let merged = fs::read(&current).unwrap();
     ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
     assert_eq!(max_event(&db), after);
+    assert_eq!(fs::read(&current).unwrap(), merged);
+    assert_eq!(fs::read(&previous).unwrap(), incoming);
 }
 
 #[test]

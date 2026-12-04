@@ -770,10 +770,9 @@ fn execute_command(mut cli: Cli) -> Result<()> {
     }
     let restore_without_probe = matches!(&cli.command, Command::Restore(_));
     let init_without_probe = matches!(&cli.command, Command::Init(_));
-    let sync_resolve_preview = matches!(
-        &cli.command,
-        Command::Sync(cli::SyncCommand::Resolve(opts)) if opts.dry_run
-    );
+    // Resolve owns publication and staging under the checkpoint lock.
+    // Publishing again would rotate out the incoming generation it retained.
+    let resolve_without_probe = matches!(&cli.command, Command::Sync(cli::SyncCommand::Resolve(_)));
     let prepared_scan = cli_secret_scan::prepare(&cli)?;
     // `init` owns schema upgrade reporting and snapshots the pre-migration
     // version itself. The ordinary publication probe opens through the
@@ -781,7 +780,7 @@ fn execute_command(mut cli: Cli) -> Result<()> {
     // before dispatch and make `init` falsely report an already-current
     // schema. Init has dedicated publication handling below for the only
     // case that needs it: a newly created workspace.
-    let mut probe = if redaction_command || init_without_probe || sync_resolve_preview {
+    let mut probe = if redaction_command || init_without_probe || resolve_without_probe {
         None
     } else {
         publication_probe(no_auto_flush)

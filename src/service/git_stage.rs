@@ -48,8 +48,10 @@
 //! the capability document advertises the compiled default as `auto_stage`,
 //! the same additive handshake R026 established for `auto_flush`.
 
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 use super::git;
 
@@ -121,17 +123,12 @@ fn stage_published_checkpoint_with(
         let raw = run_git(
             program,
             workspace_root,
-            std::iter::once("ls-files".to_string())
-                .chain(std::iter::once("-z".to_string()))
-                .chain(std::iter::once("--".to_string()))
-                .chain(plan.deletions.iter().cloned())
-                .collect::<Vec<_>>()
-                .as_slice(),
+            &["ls-files".into(), "-z".into(), "--".into(), plan.checkpoint],
         )?;
-        String::from_utf8_lossy(&raw)
-            .split('\0')
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| entry.to_string())
+        let mut tracked: BTreeSet<_> = raw.split(|byte| *byte == 0).collect();
+        plan.deletions
+            .into_iter()
+            .filter(|path| tracked.remove(path.as_bytes()))
             .collect()
     };
 
@@ -141,20 +138,75 @@ fn stage_published_checkpoint_with(
         return Ok(Vec::new());
     }
 
-    let args = std::iter::once("add".to_string())
-        .chain(std::iter::once("--".to_string()))
-        .chain(pathspecs.iter().cloned())
+    // Windows limits child-process command lines. Stream the whole literal
+    // path set to one Git add so additions and removals share an index lock.
+    run_git_add_paths(program, workspace_root, &pathspecs)?;
+    if !plan.pointers.is_empty() && !staged_pointers_match(program, workspace_root, &plan.pointers)?
+    {
+        // Git can reuse an old blob when a pointer is replaced with the
+        // same size and a filesystem timestamp matching its index entry.
+        // Renormalization forces a content read for these now-tracked files.
+        let args = [
+            "add".to_owned(),
+            "--renormalize".to_owned(),
+            "--".to_owned(),
+        ]
+        .into_iter()
+        .chain(plan.pointers.iter().cloned())
         .collect::<Vec<_>>();
-    run_git(program, workspace_root, &args)?;
+        run_git(program, workspace_root, &args)?;
+        if !staged_pointers_match(program, workspace_root, &plan.pointers)? {
+            return Err("Git index still differs from the published checkpoint pointers".into());
+        }
+    }
     Ok(pathspecs)
+}
+
+fn staged_pointers_match(
+    program: &str,
+    workspace_root: &Path,
+    pointers: &[String],
+) -> Result<bool, String> {
+    let hashes = ["hash-object".to_owned(), "--".to_owned()]
+        .into_iter()
+        .chain(pointers.iter().cloned())
+        .collect::<Vec<_>>();
+    let working = run_git(program, workspace_root, &hashes)?;
+    let working = std::str::from_utf8(&working).map_err(|error| error.to_string())?;
+    let expected = working.split_whitespace();
+    if expected.clone().count() != pointers.len() {
+        return Err("Git did not return one digest for each published checkpoint pointer".into());
+    }
+    let index = [
+        "ls-files".to_owned(),
+        "--stage".to_owned(),
+        "-z".to_owned(),
+        "--".to_owned(),
+    ]
+    .into_iter()
+    .chain(pointers.iter().cloned())
+    .collect::<Vec<_>>();
+    let indexed = run_git(program, workspace_root, &index)?;
+    let indexed = std::str::from_utf8(&indexed).map_err(|error| error.to_string())?;
+    Ok(pointers.iter().zip(expected).all(|(pointer, hash)| {
+        indexed.split('\0').any(|entry| {
+            let Some((fields, path)) = entry.split_once('\t') else {
+                return false;
+            };
+            let mut fields = fields.split_whitespace().skip(1);
+            path == pointer.as_str() && fields.next() == Some(hash) && fields.next() == Some("0")
+        })
+    }))
 }
 
 /// The workspace-root-relative pathspecs one staging attempt will use:
 /// existing published files to add, plus tombstoned paths to consider for
 /// removal staging.
 struct StagePlan {
+    checkpoint: String,
     additions: Vec<String>,
     deletions: Vec<String>,
+    pointers: Vec<String>,
 }
 
 /// Resolve the staging set against the workspace: every candidate becomes a
@@ -178,6 +230,7 @@ fn stage_plan(
     })?;
 
     let mut additions = Vec::new();
+    let mut pointers = Vec::new();
     for candidate in present {
         // Runtime files are synchronization metadata, never published state
         // (ADR-017's carve-out); the computed set cannot contain one, so a
@@ -189,12 +242,14 @@ fn stage_plan(
         if !absolute.is_file() {
             continue;
         }
-        additions.push(
-            checkpoint_rel
-                .join(candidate)
-                .to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/"),
-        );
+        let pathspec = checkpoint_rel
+            .join(candidate)
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if matches!(candidate.as_str(), "current.json" | "previous.json") {
+            pointers.push(pathspec.clone());
+        }
+        additions.push(pathspec);
     }
 
     let deletions = deleted
@@ -209,8 +264,12 @@ fn stage_plan(
         .collect();
 
     Ok(StagePlan {
+        checkpoint: checkpoint_rel
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/"),
         additions,
         deletions,
+        pointers,
     })
 }
 
@@ -220,19 +279,63 @@ fn stage_plan(
 /// staging writes the index on purpose.
 fn run_git(program: &str, workspace_root: &Path, args: &[String]) -> Result<Vec<u8>, String> {
     let subcommand = args.first().map(String::as_str).unwrap_or("git");
-    let output = Command::new(program)
+    let output = git_command(program, workspace_root)
+        .args(args)
+        .output()
+        .map_err(git_execution_error)?;
+    git_stdout(subcommand, output)
+}
+
+fn run_git_add_paths(program: &str, workspace_root: &Path, paths: &[String]) -> Result<(), String> {
+    let mut child = git_command(program, workspace_root)
+        .args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(git_execution_error)?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("Git pathspec input is unavailable")?;
+    // Drain Git's output while sending input, including when Git aborts
+    // early or emits enough diagnostics to fill a pipe.
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for path in paths {
+                stdin.write_all(path.as_bytes())?;
+                stdin.write_all(&[0])?;
+            }
+            std::io::Result::Ok(())
+        });
+        let output = child.wait_with_output();
+        let sent = writer
+            .join()
+            .map_err(|_| "Git pathspec input writer panicked")?;
+        git_stdout("add", output.map_err(git_execution_error)?)?;
+        sent.map_err(|error| format!("could not send Git staging paths: {error}"))
+    })
+}
+
+fn git_command(program: &str, workspace_root: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
         .current_dir(workspace_root)
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.untrackedCache=false"])
-        .args(args)
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "git binary not found on PATH".to_string()
-            } else {
-                format!("git could not be executed: {}", e)
-            }
-        })?;
+        .arg("--literal-pathspecs");
+    command
+}
+
+fn git_execution_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "git binary not found on PATH".to_string()
+    } else {
+        format!("git could not be executed: {error}")
+    }
+}
+
+fn git_stdout(subcommand: &str, output: Output) -> Result<Vec<u8>, String> {
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -409,6 +512,134 @@ mod tests {
             "{}",
             index
         );
+    }
+
+    #[test]
+    fn staging_rehashes_a_same_size_pointer_with_a_stale_git_stat_entry() {
+        let (root, checkpoint_dir) = workspace_with_checkpoint();
+        let git = |args: &[&str]| {
+            run_git(
+                "git",
+                root.path(),
+                &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "--local", "core.trustctime", "false"]);
+        git(&["config", "--local", "core.checkStat", "minimal"]);
+        let previous = ".beads/checkpoint/previous.json";
+        let prior = checkpoint_dir.join("previous.json");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        write_file(&checkpoint_dir, "previous.json", "{\"root\":1}\n");
+        fs::File::options()
+            .write(true)
+            .open(&prior)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        write_file(root.path(), "work.txt", "staged work\n");
+        git(&["add", "--", previous, "work.txt"]);
+        write_file(root.path(), "work.txt", "unstaged work\n");
+
+        write_file(&checkpoint_dir, "previous.json", "{\"root\":2}\n");
+        fs::File::options()
+            .write(true)
+            .open(&prior)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        git(&["add", "--", previous]);
+        assert_eq!(
+            git(&["show", ":0:.beads/checkpoint/previous.json"]),
+            b"{\"root\":1}\n"
+        );
+
+        let staged = stage_published_checkpoint(
+            root.path(),
+            &checkpoint_dir,
+            &["previous.json".to_owned()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(staged, vec![previous]);
+        assert_eq!(
+            git(&["show", ":0:.beads/checkpoint/previous.json"]),
+            b"{\"root\":2}\n"
+        );
+        assert_eq!(git(&["show", ":0:work.txt"]), b"staged work\n");
+        assert_eq!(
+            fs::read(root.path().join("work.txt")).unwrap(),
+            b"unstaged work\n"
+        );
+    }
+
+    #[test]
+    fn staging_large_fileset_uses_literal_paths_and_preserves_unrelated_entries() {
+        let (root, checkpoint_dir) = workspace_with_checkpoint();
+        let git = |args: &[&str]| {
+            run_git(
+                "git",
+                root.path(),
+                &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        git(&["init", "-q"]);
+        let removed: Vec<_> = (0..420)
+            .map(|number| format!("objects/old-{number:064x}.jsonl"))
+            .collect();
+        let mut added: Vec<_> = (0..420)
+            .map(|number| format!("objects/new-{number:064x}.jsonl"))
+            .collect();
+        added.push("objects/literal[1].jsonl".to_owned());
+        let workspace_path = |path: &str| format!(".beads/checkpoint/{path}");
+        assert!(
+            removed
+                .iter()
+                .map(|path| workspace_path(path).len() + 1)
+                .sum::<usize>()
+                > 32767
+        );
+
+        for path in &removed {
+            write_file(&checkpoint_dir, path, "old");
+        }
+        write_file(&checkpoint_dir, "objects/literal1.jsonl", "staged");
+        write_file(root.path(), "work.txt", "staged");
+        git(&["add", "--", ".beads/checkpoint", "work.txt"]);
+        write_file(&checkpoint_dir, "objects/literal1.jsonl", "unstaged");
+        write_file(root.path(), "work.txt", "unstaged");
+        for path in &removed {
+            fs::remove_file(checkpoint_dir.join(path)).unwrap();
+        }
+        for path in &added {
+            write_file(&checkpoint_dir, path, "new");
+        }
+
+        let staged =
+            stage_published_checkpoint(root.path(), &checkpoint_dir, &added, &removed).unwrap();
+        assert_eq!(staged.len(), added.len() + removed.len());
+        let expected: BTreeSet<_> = added
+            .iter()
+            .map(|path| workspace_path(path))
+            .chain([
+                workspace_path("objects/literal1.jsonl"),
+                "work.txt".to_owned(),
+            ])
+            .collect();
+        let indexed: BTreeSet<_> = String::from_utf8(git(&["ls-files", "-z"]))
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(indexed, expected);
+        assert_eq!(
+            git(&["show", ":0:.beads/checkpoint/objects/literal1.jsonl"]),
+            b"staged"
+        );
+        assert_eq!(git(&["show", ":0:work.txt"]), b"staged");
+        assert_eq!(fs::read(root.path().join("work.txt")).unwrap(), b"unstaged");
     }
 
     #[test]
