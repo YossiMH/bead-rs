@@ -839,6 +839,106 @@ fn v1_refuses_semantics_no_command_has() {
     );
 }
 
+/// Manifest v1 does not accept claim credentials, so its claim-epoch failure
+/// must direct callers to the corresponding single-row command rather than
+/// suggesting that the fencing token can be added to the manifest.
+#[test]
+fn claimed_operation_diagnostic_points_to_single_row_command() {
+    let workspace = setup("r033claimdiag");
+    let id = create_issue(workspace.path(), "claimed work");
+    let claimed = run(
+        workspace.path(),
+        &["claim", "--assignee", "worker-1", "--json"],
+    );
+    assert_exit(&claimed, 0, "claim the issue for the diagnostic test");
+    let claim: Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    assert_eq!(claim["bead_id"], Value::String(id.clone()));
+
+    let shown = run(workspace.path(), &["show", &id, "--json"]);
+    assert_exit(&shown, 0, "show the claimed issue");
+    let issue: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(issue["assignee"], Value::String("worker-1".into()));
+    assert_eq!(issue["claim_epoch"], Value::from(1));
+    let revision = issue["revision"].as_i64().unwrap();
+
+    for (kind, operation) in [
+        (
+            "update",
+            serde_json::json!({
+                "op": "update",
+                "id": &id,
+                "description": "planned",
+                "if_revision": revision,
+            }),
+        ),
+        (
+            "close",
+            serde_json::json!({
+                "op": "close",
+                "id": &id,
+                "reason": "done",
+                "if_revision": revision,
+            }),
+        ),
+    ] {
+        let body = serde_json::json!({
+            "manifest_version": 1,
+            "operations": [operation],
+        })
+        .to_string();
+        let path = write_manifest(workspace.path(), "claimed.json", &body);
+        let output = manifest(workspace.path(), "dry-run", &path);
+        assert_exit(
+            &output,
+            4,
+            "manifest must refuse a claimed operation without a token",
+        );
+        assert_stderr_contains(
+            &output,
+            "manifest v1 does not accept claim credentials",
+            kind,
+        );
+        assert_stderr_contains(&output, "claim epoch 1", "current epoch is identified");
+        assert_stderr_contains(
+            &output,
+            &format!("single-row `bead {kind}` command"),
+            "single-row remedy is named",
+        );
+        assert_stderr_contains(&output, "--fencing-token", "supported flag is named");
+        assert_stderr_contains(&output, "bead show <ID> --json", "epoch lookup is named");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("pass --fencing-token"),
+            "manifest diagnostic suggested an unsupported field: {stderr}"
+        );
+
+        let after = run(workspace.path(), &["show", &id, "--json"]);
+        assert_exit(&after, 0, "show the unchanged claimed issue");
+        let after: Value = serde_json::from_slice(&after.stdout).unwrap();
+        assert_eq!(after["claim_epoch"], Value::from(1));
+        assert_eq!(after["revision"], Value::from(revision));
+        assert_eq!(after["assignee"], Value::String("worker-1".into()));
+    }
+
+    let body = serde_json::json!({
+        "manifest_version": 1,
+        "operations": [{
+            "op": "update",
+            "id": id,
+            "notes": "planned",
+            "fencing_token": 1,
+        }],
+    })
+    .to_string();
+    let path = write_manifest(workspace.path(), "unsupported-token.json", &body);
+    let output = manifest(workspace.path(), "dry-run", &path);
+    assert_exit(
+        &output,
+        5,
+        "manifest v1 must continue to reject fencing_token",
+    );
+}
+
 /// The text format prints one line per operation with the same information
 /// the JSON result map carries.
 #[test]

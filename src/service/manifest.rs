@@ -832,7 +832,24 @@ fn with_operation_context(index: usize, kind: &str, error: Error) -> Error {
         // ValidationError maps to exit 4, the same as Conflict.
         Error::Validation(_) => Error::conflict(message),
         Error::LeaseExpired(_) => Error::LeaseExpired(message),
-        Error::LeaseConflict(_) => Error::LeaseConflict(message),
+        Error::LeaseConflict(detail) => {
+            if detail.starts_with("Claim-epoch credential required:") {
+                // The primitive-level guard is shared with single-row
+                // commands, where `--fencing-token` is a valid remedy.
+                // Manifest v1 cannot carry it, so point to the supported path.
+                let reason = detail
+                    .split_once("; pass --fencing-token")
+                    .map_or(detail.as_str(), |(reason, _)| reason);
+                Error::LeaseConflict(format!(
+                    "operation {index} ({kind}): {reason}; manifest v1 does not accept claim credentials. \
+                     Apply this operation with the corresponding single-row `bead {kind}` command, \
+                     passing the current epoch as `--fencing-token`; `bead show <ID> --json` reports \
+                     the current revision and epoch"
+                ))
+            } else {
+                Error::LeaseConflict(message)
+            }
+        }
         Error::ClaimRefused { .. } => Error::conflict(message),
         Error::Integrity(_) => Error::integrity(message),
         Error::DatabaseBusy(_) => Error::DatabaseBusy(message),
