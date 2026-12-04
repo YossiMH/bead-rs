@@ -19,7 +19,7 @@
 
 use super::restored_branch::RestoredBranchReport;
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -245,7 +245,11 @@ impl Candidate {
 /// shape, root hash, unresolved tombstones, and the monolithic view. Object
 /// files are content-addressed, so they do not conflict; they are read
 /// from the worktree.
-fn verify_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<(), String> {
+fn verify_candidate(
+    candidate: &mut Candidate,
+    checkpoint_dir: &Path,
+    first_recovered_object: usize,
+) -> Result<(), String> {
     let pointer = candidate.pointer()?;
     let mode = pointer
         .get("mode")
@@ -261,6 +265,15 @@ fn verify_candidate(candidate: &Candidate, checkpoint_dir: &Path) -> Result<(), 
             }
             let pointer = read_restore_pointer(&path).map_err(|e| e.to_string())?;
             verify_restore_source(&path, &pointer.generation_id).map_err(|e| e.to_string())?;
+        }
+        if first_recovered_object < candidate.files.len() {
+            let referenced = fileset_present(&staged).map_err(|e| e.to_string())?;
+            let recovered = candidate.files.split_off(first_recovered_object);
+            candidate.files.extend(
+                recovered
+                    .into_iter()
+                    .filter(|(path, _)| referenced.contains(path)),
+            );
         }
         return Ok(());
     }
@@ -411,6 +424,129 @@ fn index_candidates(
     Ok(candidates)
 }
 
+/// List the regular checkpoint artifacts in one committed Git tree.
+fn checkpoint_git_tree(workspace_root: &Path, tree: &str) -> Result<BTreeMap<String, String>> {
+    let listing = read_only_git(
+        workspace_root,
+        &["ls-tree", "-r", "-z", tree, "--", ".beads/checkpoint"],
+    )
+    .map_err(|error| anyhow!(error))?;
+    let mut blobs = BTreeMap::new();
+    for entry in std::str::from_utf8(&listing)?
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+    {
+        let (meta, path) = entry
+            .split_once('\t')
+            .ok_or_else(|| anyhow!("Malformed checkpoint Git tree row"))?;
+        let path = path
+            .strip_prefix(".beads/checkpoint/")
+            .ok_or_else(|| anyhow!("Unexpected checkpoint Git path"))?;
+        if !matches!(path, "current.json" | "previous.json" | "forensic.jsonl")
+            && !is_generation_object_path(path)
+        {
+            continue;
+        }
+        let mut fields = meta.split_whitespace();
+        if fields.next() != Some("100644") || fields.next() != Some("blob") {
+            bail!("Checkpoint Git tree path is not a regular file: {path}");
+        }
+        let oid = fields
+            .next()
+            .ok_or_else(|| anyhow!("Missing checkpoint Git blob identity"))?;
+        blobs.insert(path.to_owned(), oid.to_owned());
+    }
+    Ok(blobs)
+}
+
+/// Git may cleanly remove an unchanged artifact still referenced by the
+/// other side's current or previous generation. Read such paths only from
+/// that side's authenticated commit; tracked missing or corrupt files still
+/// fail verification. The verified closures select which recovered blobs
+/// the application actually needs.
+fn recover_git_removed_objects(
+    candidate: &mut Candidate,
+    workspace_root: &Path,
+    checkpoint_dir: &Path,
+    entries: &[(String, String, i64)],
+    indexed: &BTreeSet<&str>,
+) -> Result<usize> {
+    if candidate.pointer().map_err(|error| anyhow!(error))?["mode"] != "set-v2" {
+        return Ok(candidate.files.len());
+    }
+    let (stage, reference) = match &candidate.side {
+        RestoredSide::Ours => (2, "HEAD"),
+        RestoredSide::Theirs => (3, "MERGE_HEAD"),
+    };
+    let reference = if stage == 3
+        && read_only_git(
+            workspace_root,
+            &["rev-parse", "--verify", "--quiet", "REBASE_HEAD^{commit}"],
+        )
+        .is_ok()
+    {
+        "REBASE_HEAD"
+    } else {
+        reference
+    };
+    let Ok(commit) = read_only_git(
+        workspace_root,
+        &["rev-parse", "--verify", "--quiet", reference],
+    ) else {
+        return Ok(candidate.files.len());
+    };
+    let tree = checkpoint_git_tree(workspace_root, std::str::from_utf8(&commit)?.trim())?;
+    let Some((_, current_oid, _)) = entries
+        .iter()
+        .find(|(name, _, number)| name == ".beads/checkpoint/current.json" && *number == stage)
+    else {
+        return Ok(candidate.files.len());
+    };
+    if tree.get("current.json") != Some(current_oid) {
+        return Ok(candidate.files.len());
+    }
+
+    // Git may resolve a pointer without putting it in the conflict index.
+    // Scan the authenticated side's retained view in that case.
+    for name in ["previous.json", "forensic.jsonl"] {
+        let git_path = format!(".beads/checkpoint/{name}");
+        if entries.iter().any(|(path, _, _)| path == &git_path) {
+            let staged = entries
+                .iter()
+                .find(|(path, _, number)| path == &git_path && *number == stage)
+                .map(|(_, oid, _)| oid);
+            if staged != tree.get(name) {
+                bail!("Checkpoint Git stage {stage} at {git_path} does not match the authenticated side");
+            }
+            continue;
+        }
+        if let Some(oid) = tree.get(name) {
+            let bytes = blob_bytes(workspace_root, oid).map_err(|error| anyhow!(error))?;
+            candidate.files.push((name.to_owned(), bytes));
+        } else {
+            candidate.deleted.push(name.to_owned());
+        }
+    }
+    let first_recovered_object = candidate.files.len();
+    for (path, oid) in tree {
+        if !is_generation_object_path(&path)
+            || indexed.contains(format!(".beads/checkpoint/{path}").as_str())
+        {
+            continue;
+        }
+        match std::fs::symlink_metadata(checkpoint_dir.join(&path)) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let bytes = blob_bytes(workspace_root, &oid).map_err(|error| {
+            anyhow!("Cannot read Git-removed checkpoint artifact {path}: {error}")
+        })?;
+        candidate.files.push((path, bytes));
+    }
+    Ok(first_recovered_object)
+}
+
 /// Build a checkpoint view without touching the working pointers.
 fn snapshot_checkpoint(checkpoint_dir: &Path) -> Result<tempfile::TempDir> {
     let temporary = tempfile::Builder::new()
@@ -511,44 +647,24 @@ fn verified_merge_ancestor(
     if lines.next().is_some() {
         return Ok(None);
     }
-    let listing = read_only_git(
-        workspace_root,
-        &["ls-tree", "-r", "-z", base, "--", ".beads/checkpoint"],
-    )
-    .map_err(|e| anyhow!(e))?;
+    let tree = checkpoint_git_tree(workspace_root, base)?;
+    if tree.get("current.json").map(String::as_str) != Some(stage_one_oid) {
+        return Ok(None);
+    }
     let temporary = tempfile::Builder::new()
         .prefix("bead-sync-ancestor-")
         .tempdir()?;
-    for line in std::str::from_utf8(&listing)?
-        .split('\0')
-        .filter(|line| !line.is_empty())
-    {
-        let (info, path) = line
-            .split_once('\t')
-            .ok_or_else(|| anyhow!("Malformed checkpoint Git tree row"))?;
-        let path = path
-            .strip_prefix(".beads/checkpoint/")
-            .ok_or_else(|| anyhow!("Unexpected checkpoint Git path"))?;
-        if path != "current.json" && path != "forensic.jsonl" && !is_generation_object_path(path) {
+    for (path, oid) in tree {
+        if path == "previous.json" {
             continue;
         }
-        let mut fields = info.split_whitespace();
-        if fields.next() != Some("100644") || fields.next() != Some("blob") {
-            bail!("Checkpoint merge-base path is not a regular file: {}", path);
-        }
-        let oid = fields
-            .next()
-            .ok_or_else(|| anyhow!("Missing checkpoint Git blob identity"))?;
-        if path == "current.json" && oid != stage_one_oid {
-            return Ok(None);
-        }
-        let target = temporary.path().join(path);
+        let target = temporary.path().join(&path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(
             target,
-            blob_bytes(workspace_root, oid).map_err(|e| anyhow!(e))?,
+            blob_bytes(workspace_root, &oid).map_err(|e| anyhow!(e))?,
         )?;
     }
     let path = temporary.path().join("current.json");
@@ -850,7 +966,38 @@ pub fn resolve_conflicts(
             return Ok(report);
         }
     }
-    candidates.retain(|candidate| verify_candidate(candidate, &checkpoint_dir).is_ok());
+    let index_paths = read_only_git(
+        workspace_root,
+        &[
+            "ls-files",
+            "-z",
+            "--",
+            crate::service::git::CHECKPOINT_PATHSPEC,
+        ],
+    )
+    .map_err(|error| anyhow!(error))?;
+    let indexed = std::str::from_utf8(&index_paths)?
+        .split('\0')
+        .collect::<BTreeSet<_>>();
+    let mut rejected = Vec::new();
+    candidates.retain_mut(|candidate| {
+        let verified = recover_git_removed_objects(
+            candidate,
+            workspace_root,
+            &checkpoint_dir,
+            &entries,
+            &indexed,
+        )
+        .and_then(|first| {
+            verify_candidate(candidate, &checkpoint_dir, first).map_err(|error| anyhow!(error))
+        });
+        if let Err(error) = verified {
+            rejected.push(format!("{}: {error}", candidate.side.as_str()));
+            false
+        } else {
+            true
+        }
+    });
     let local = candidates.iter().find(|candidate| is_local(candidate));
     let incoming: Candidate = match candidates
         .iter()
@@ -862,13 +1009,14 @@ pub fn resolve_conflicts(
         [] => {
             return Err(anyhow!(format!(
                 "sync resolve refused: neither conflicted side verifies as the incoming \
-                 checkpoint (verified sides: {}); the local generation is {:?} - recover with \
+                 checkpoint (verified sides: {}; rejected sides: {}); the local generation is {:?} - recover with \
                  `bead restore --source .beads/checkpoint --generation <GEN> --actor <WHO>`",
                 candidates
                     .iter()
                     .map(|c| c.side.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
+                rejected.join("; "),
                 recorded.as_ref().map(|(g, _)| g.as_str()).unwrap_or("none")
             )))
         }
@@ -881,7 +1029,7 @@ pub fn resolve_conflicts(
         }
     };
     let local = local.ok_or_else(|| {
-        anyhow!("sync resolve refused: the locally recorded checkpoint closure could not be verified for retained-generation inspection")
+        anyhow!("sync resolve refused: the locally recorded checkpoint closure could not be verified for retained-generation inspection ({})", rejected.join("; "))
     })?;
     report.incoming_generation = Some(incoming.generation_id.clone());
     report.restored_side = Some(incoming.side.clone());

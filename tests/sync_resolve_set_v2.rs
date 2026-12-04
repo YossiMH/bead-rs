@@ -120,6 +120,10 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
     assert_eq!(base["mode"], "set-v2");
     let boundary = base["snapshot_sequence"].as_i64().unwrap() + 1;
     ok(git(local.path(), &["init", "--initial-branch=main"]));
+    ok(git(
+        local.path(),
+        &["config", "--local", "core.autocrlf", "false"],
+    ));
     commit_checkpoint(local.path(), "shared verified checkpoint");
 
     let local_checkpoint = checkpoint(local.path());
@@ -355,6 +359,33 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
 fn comment_import_preserves_a_completed_claim_hold_and_release() {
     let c = conflict(false, true);
     let dir = c.local.path();
+    let previous: Value = serde_json::from_str(&ok(git(
+        dir,
+        &["show", ":3:.beads/checkpoint/previous.json"],
+    )))
+    .unwrap();
+    let root = previous["active_root"]["path"].as_str().unwrap();
+    let manifest: Value = serde_json::from_str(&ok(git(
+        dir,
+        &["show", &format!("MERGE_HEAD:.beads/checkpoint/{root}")],
+    )))
+    .unwrap();
+    assert!(
+        manifest["shards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|artifact| {
+                let path = artifact["path"].as_str().unwrap();
+                !checkpoint(dir).join(path).exists()
+                    && ok(git(
+                        dir,
+                        &["ls-files", "--", &format!(".beads/checkpoint/{path}")],
+                    ))
+                    .is_empty()
+            }),
+        "fixture should contain a peer-retained shard Git cleanly removed"
+    );
     let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
     let local_history = || {
         let mut q = db.prepare("SELECT origin_store_uuid,origin_event_sequence,kind,detail FROM events WHERE issue_id=?1 ORDER BY sequence").unwrap();
@@ -522,8 +553,11 @@ fn failed_index_stage_can_resume_without_reimporting_history() {
     fs::write(&lock, b"simulated index writer").unwrap();
     let first = bead(dir, &["sync", "resolve", "--actor", "reviewer"]);
     assert!(!first.status.success());
-    assert!(String::from_utf8_lossy(&first.stderr)
-        .contains("checkpoint were published, but Git staging failed"));
+    let failure = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        failure.contains("checkpoint were published, but Git staging failed"),
+        "{failure}"
+    );
     assert_ne!(fs::read(&current).unwrap(), current_before);
     assert_eq!(fs::read(&lock).unwrap(), b"simulated index writer");
     let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
@@ -554,8 +588,11 @@ fn a_conflicting_stage_one_pointer_cannot_attest_the_shared_root() {
         &["sync", "resolve", "--actor", "reviewer", "--dry-run"],
     );
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr)
-        .contains("does not attest the verified shared prefix"));
+    let failure = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        failure.contains("does not attest the verified shared prefix"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -651,6 +688,7 @@ fn remote_advanced_commit_can_resume_after_pointer_publication_failure() {
     ok(bead(dir, &["init", "--prefix", "trial"]));
     ok(bead(dir, &["create", "--title", "Shared base issue"]));
     ok(git(dir, &["init", "--initial-branch=main"]));
+    ok(git(dir, &["config", "--local", "core.autocrlf", "false"]));
     commit_checkpoint(dir, "shared Git base");
     ok(git(dir, &["branch", "peer"]));
     ok(bead(
