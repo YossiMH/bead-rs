@@ -102,7 +102,15 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
     ok(bead(local.path(), &["init", "--prefix", "trial"]));
     let physical = ok(bead(
         local.path(),
-        &["create", "--title", "Physical test plan", "--priority", "0"],
+        &[
+            "create",
+            "--title",
+            "Physical test plan",
+            "--priority",
+            "0",
+            "--resource-key",
+            "qualification-stand",
+        ],
     ));
     let model = ok(bead(
         local.path(),
@@ -180,7 +188,7 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
         ],
     ));
     let claim: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(claim["id"], physical);
+    assert_eq!(claim["bead_id"], physical);
     if release_claim {
         let token = claim["lease"]["fencing_token"]
             .as_i64()
@@ -193,6 +201,8 @@ fn fixture(same_issue: bool, release_claim: bool, mode: FixtureMode) -> Conflict
                 &physical,
                 "--notes",
                 "Hold recorded by the local claimant",
+                "--status",
+                "blocked",
                 "--fencing-token",
                 &token,
             ],
@@ -268,6 +278,15 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
     let pointers_before = fs::read(&current).unwrap();
     let db = Connection::open(dir.join(".beads/beads.db")).unwrap();
     let lease_before = lease(&db, &c.physical);
+    let lock = || {
+        db.query_row(
+            "SELECT resource_key,lease_fencing_token,acquired_at FROM resource_locks WHERE issue_id=?1",
+            [&c.physical],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        )
+        .unwrap()
+    };
+    let lock_before = lock();
     let events_before = max_event(&db);
     let locks = [
         dir.join(".beads/operation.lock"),
@@ -286,6 +305,7 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
     assert_eq!(fs::read(&current).unwrap(), pointers_before);
     assert_eq!(max_event(&db), events_before);
     assert_eq!(lease(&db, &c.physical), lease_before);
+    assert_eq!(lock(), lock_before);
     assert!(locks.iter().all(|path| !path.exists()));
     assert_eq!(fs::read(index_path).unwrap(), index_before);
     assert_eq!(
@@ -295,6 +315,7 @@ fn disjoint_root_comment_import_preserves_the_local_lease_and_both_origins() {
 
     ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
     assert_eq!(lease(&db, &c.physical), lease_before);
+    assert_eq!(lock(), lock_before);
     let stored: (String, String, String) = db
         .query_row(
             "SELECT issue_id,author,body FROM comments WHERE id=?1",
@@ -339,8 +360,8 @@ fn comment_import_preserves_a_completed_claim_hold_and_release() {
         let mut q = db.prepare("SELECT origin_store_uuid,origin_event_sequence,kind,detail FROM events WHERE issue_id=?1 ORDER BY sequence").unwrap();
         q.query_map([&c.physical], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
             ))
@@ -350,19 +371,27 @@ fn comment_import_preserves_a_completed_claim_hold_and_release() {
         .unwrap()
     };
     let before = local_history();
+    let historical_lease = lease(&db, &c.physical);
     assert!(before.iter().any(|(_, _, kind, _)| kind == "claimed"));
     assert_eq!(before.last().unwrap().2, "released");
     ok(bead(dir, &["sync", "resolve", "--actor", "reviewer"]));
     assert_eq!(local_history(), before);
-    let state: (String, String, i64) = db.query_row(
-        "SELECT base_status,notes,(SELECT COUNT(*) FROM leases WHERE issue_id=?1) FROM issues WHERE id=?1",
-        [&c.physical], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).unwrap();
+    assert_eq!(lease(&db, &c.physical), historical_lease);
+    let state: (String, String, Option<String>, bool, i64) = db
+        .query_row(
+            "SELECT base_status,notes,assignee,manual_blocked,
+              (SELECT COUNT(*) FROM resource_locks WHERE issue_id=?1) FROM issues WHERE id=?1",
+            [&c.physical],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
     assert_eq!(
         state,
         (
             "open".into(),
             "Hold recorded by the local claimant".into(),
+            None,
+            true,
             0
         )
     );
