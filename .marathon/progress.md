@@ -2875,3 +2875,20 @@ identities and the covered-ahead classifier are untouched. Separate regressions
 exercise a changed upstream generation, the retained target allocator after row
 deletion, and exhaustion. The test runs and independent review were in progress
 when this source increment was backed up.
+
+Verification of source commit `820bbd1a4597267416e548c77c83e8f336c91037` on
+Linux x86_64 completed with Rust 1.100.1. Formatting and all-target strict
+Clippy passed. All 384 library cases, 16 remote-advanced cases, 17 verified
+restore cases, and 6 restored-branch reconciliation cases passed. These tests
+covered source and target ingestion high-water marks, finite sequence space,
+new publication with the original wire identities, genuinely divergent
+upstream content, concurrent restore, and receipt attribution.
+
+The full locked default test run used a Git-free temporary directory and ran
+146 targets including doctests. The first pass recorded 1,902 passed, 41
+failed, and 8 ignored. All 41 failures came from six targets that execute the
+repository's historical Nix ELF binaries. This Debian host lacks the absolute
+Nix loader path encoded in those pins. The six complete targets then passed
+72/72 with a process-local read-only mapping of the system ELF interpreter to
+that path. The pin bytes, their hash checks, and all test assertions stayed
+intact. Accounting for repeated tests gives 1,943 passed and 8 ignored.
