@@ -240,13 +240,15 @@ forked identities provides a distributed claim lock.
 
 `bead sync resolve` MUST verify the complete Set v2 closure selected by the
 incoming index side, including a retained previous generation when present.
-The resolver MUST prove any shared Git merge ancestor against the complete
-checkpoint closure in the immutable merge-base tree and the exact stage-one
-pointer blob. Dry-run and apply MUST classify the same history and reject
+The resolver MUST prove any shared Git ancestor using the exact stage-one
+pointer blob and complete checkpoint closure in the immutable merge-base
+tree or the single parent of the commit stopped during a rebase. A missing
+indexed blob is an error. Dry-run and apply MUST classify the same history and reject
 the same input against an isolated checkpoint view. Dry-run takes a consistent
 snapshot from a read-only database connection and runs prospective writes
-only in that private copy. A rejected reconciliation MUST leave the working
-pointer and Git index intact.
+only in that private copy. SQLite may create runtime WAL companions when
+opening the source. A rejected reconciliation MUST leave the authoritative
+task data, working pointer and Git index intact.
 
 A same-UUID divergence may admit a verified administrative restore followed
 by one root comment on an existing issue when the restore attests the exact
@@ -265,10 +267,12 @@ This case grants no authority to import foreign leases or other divergent
 mutations of existing issues.
 
 If publication fails after the database merge commits, the resolver reports
-that boundary and restores its saved working checkpoint files when possible.
-If only Git staging fails after durable publication, repeating the command
-verifies the published checkpoint and retained incoming root against the
-merge receipt before retrying staging without duplicating imported events.
+that boundary and restores its saved working checkpoint files when the
+recorded root has not advanced. A retry of a regular committed merge MUST
+verify the original incoming prefix, locally recorded index side and exact
+local merge receipt before continuing with publication. After durable
+publication, a staging retry verifies the published checkpoint and retained
+incoming root against the merge receipt without duplicating events.
 
 ## Conformance scenarios
 
