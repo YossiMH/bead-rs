@@ -683,9 +683,28 @@ pub fn reopen_issue_with_override(
         }
     }
 
-    // Enforce the claim-epoch credential (or apply the audited override) while
-    // the issue is claimed
-    validate_claimant_credential(&tx, id, &issue, fencing_token, override_claim)?;
+    // An explicit recovery request on an already-open issue is still the
+    // documented no-op: it does not recover ownership or append an override
+    // event. Keep the reason contract here for direct service callers. An
+    // ordinary reopen still passes through the claimant fence, even when the
+    // lifecycle transition itself would be idempotent.
+    if issue.base_status == BaseStatus::Open {
+        if let Some(reason) = override_claim {
+            if reason.trim().is_empty() {
+                return Err(Error::validation(
+                    "--override-claim requires a non-empty recovery reason",
+                ));
+            }
+        } else {
+            validate_claimant_credential(&tx, id, &issue, fencing_token, None)?;
+        }
+    } else {
+        // A closed issue must validate its live claim or append the audited
+        // recovery event. Other statuses reach the same gate before the
+        // lifecycle transition refuses them, so that transaction rolls back
+        // both the override audit and the attempted reopen.
+        validate_claimant_credential(&tx, id, &issue, fencing_token, override_claim)?;
+    }
 
     let result = reopen_issue_impl(&mut tx, &issue)?;
 

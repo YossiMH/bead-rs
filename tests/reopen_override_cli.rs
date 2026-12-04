@@ -111,6 +111,21 @@ fn event_count(workspace: &Path, id: &str) -> i64 {
         .unwrap()
 }
 
+fn event_extent(workspace: &Path) -> (i64, i64) {
+    Connection::open(workspace.join(".beads/beads.db"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn shown_issue(workspace: &Path, id: &str) -> Value {
+    serde_json::from_slice(&run(workspace, &["show", id, "--json"]).stdout).unwrap()
+}
+
 #[test]
 fn expired_closed_claim_requires_a_reasoned_override_and_publishes_it() {
     let workspace = tempfile::tempdir().unwrap();
@@ -248,4 +263,90 @@ fn claim_override_does_not_allow_reopen_from_an_open_claim() {
     );
     assert_eq!(issue_state(workspace.path(), &id), before);
     assert_eq!(event_count(workspace.path(), &id), initial_events);
+}
+
+#[test]
+fn explicit_override_on_an_open_assigned_issue_is_a_true_noop() {
+    let workspace = tempfile::tempdir().unwrap();
+    run(workspace.path(), &["init", "--prefix", "reopen"]);
+    let id = String::from_utf8(
+        run(
+            workspace.path(),
+            &["create", "--title", "assigned open issue"],
+        )
+        .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    run(
+        workspace.path(),
+        &["update", &id, "--assignee", "reopen-test-worker"],
+    );
+
+    let state_before = issue_state(workspace.path(), &id);
+    assert_eq!(state_before.0, "open");
+    assert_eq!(state_before.1.as_deref(), Some("reopen-test-worker"));
+    let content_before = shown_issue(workspace.path(), &id);
+    let events_before = event_extent(workspace.path());
+    let pointer_before =
+        std::fs::read(workspace.path().join(".beads/checkpoint/current.json")).unwrap();
+
+    // The no-override path must still require the current claim credential,
+    // even though reopening this already-open issue would be a no-op.
+    let ordinary = bead(workspace.path(), &["reopen", &id]);
+    assert_eq!(ordinary.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&ordinary.stderr).contains("Claim-epoch credential"));
+    assert_eq!(issue_state(workspace.path(), &id), state_before);
+    assert_eq!(shown_issue(workspace.path(), &id), content_before);
+    assert_eq!(event_extent(workspace.path()), events_before);
+    assert_eq!(
+        std::fs::read(workspace.path().join(".beads/checkpoint/current.json")).unwrap(),
+        pointer_before
+    );
+
+    // Repeating the explicit recovery request on the already-open issue is
+    // idempotent: neither the override nor reopen should publish an event or
+    // advance the native checkpoint pointer.
+    for _ in 0..2 {
+        run(
+            workspace.path(),
+            &[
+                "reopen",
+                &id,
+                "--override-claim",
+                "retry after verifying the issue is already open",
+                "--if-revision",
+                &state_before.2.to_string(),
+            ],
+        );
+        assert_eq!(issue_state(workspace.path(), &id), state_before);
+        assert_eq!(shown_issue(workspace.path(), &id), content_before);
+        assert_eq!(event_extent(workspace.path()), events_before);
+        assert_eq!(
+            std::fs::read(workspace.path().join(".beads/checkpoint/current.json")).unwrap(),
+            pointer_before
+        );
+    }
+
+    // Explicit recovery does not bypass optimistic revision guards.
+    assert_failure_contains(
+        workspace.path(),
+        &[
+            "reopen",
+            &id,
+            "--override-claim",
+            "retry after verifying the issue is already open",
+            "--if-revision",
+            &(state_before.2 + 1).to_string(),
+        ],
+        "Revision mismatch",
+    );
+    assert_eq!(issue_state(workspace.path(), &id), state_before);
+    assert_eq!(shown_issue(workspace.path(), &id), content_before);
+    assert_eq!(event_extent(workspace.path()), events_before);
+    assert_eq!(
+        std::fs::read(workspace.path().join(".beads/checkpoint/current.json")).unwrap(),
+        pointer_before
+    );
 }
