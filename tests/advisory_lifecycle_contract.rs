@@ -18,7 +18,7 @@ fn command(root: &Path) -> Command {
 fn workspace() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
         .prefix("advisory-contract-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap();
     // Fence discovery before the first CLI invocation.
     fs::create_dir(root.path().join(".beads")).unwrap();

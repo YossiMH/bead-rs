@@ -106,7 +106,7 @@ fn authorization_header_and_bare_bearer_use_their_distinct_minimums() {
 fn full_authorization_finding_is_selectable_by_all_blocking_atomic_redaction() {
     let root = tempfile::Builder::new()
         .prefix("authorization-redaction-")
-        .tempdir_in("/var/tmp")
+        .tempdir()
         .unwrap();
     fs::create_dir(root.path().join(".beads")).unwrap();
     fs::write(

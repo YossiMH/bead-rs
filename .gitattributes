@@ -1,0 +1,3 @@
+# Content-addressed fixtures must retain their committed bytes on every OS.
+tests/fixtures/**/*.json -text
+tests/fixtures/**/*.jsonl -text

@@ -689,7 +689,7 @@ pub fn build_binary_variant(features: &[&str]) -> anyhow::Result<PathBuf> {
     use std::process::Command;
 
     let mut cargo = Command::new("cargo");
-    cargo.args(["build", "--bins"]);
+    cargo.args(["build", "--bin", "bead", "--message-format=json"]);
 
     for feature in features {
         cargo.args(["--features", feature]);
@@ -702,14 +702,64 @@ pub fn build_binary_variant(features: &[&str]) -> anyhow::Result<PathBuf> {
         anyhow::bail!("Failed to build binary variant: {}", stderr);
     }
 
-    // Return path to debug binary
-    Ok(PathBuf::from("./target/debug/bead"))
+    bead_executable_from_build_output(&output.stdout)
+}
+
+fn bead_executable_from_build_output(output: &[u8]) -> anyhow::Result<PathBuf> {
+    for line in std::str::from_utf8(output)?.lines() {
+        let message: serde_json::Value = serde_json::from_str(line)?;
+        if message["reason"] == "compiler-artifact" && message["target"]["name"] == "bead" {
+            if let Some(executable) = message["executable"].as_str() {
+                return Ok(PathBuf::from(executable));
+            }
+        }
+    }
+    anyhow::bail!("Cargo did not report the bead executable")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    #[test]
+    fn variant_executable_comes_from_the_build_output() {
+        let executable = std::env::temp_dir().join(format!(
+            "bead-built-variant{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let output = [
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "name": "generate-man-pages" },
+                "executable": "another-program",
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "name": "bead" },
+                "executable": null,
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "name": "bead" },
+                "executable": executable,
+            }),
+        ]
+        .map(|message| message.to_string())
+        .join("\n");
+
+        assert_eq!(
+            bead_executable_from_build_output(output.as_bytes()).unwrap(),
+            executable
+        );
+    }
+
+    #[test]
+    fn variant_executable_rejects_output_without_an_executable() {
+        let output =
+            br#"{"reason":"compiler-artifact","target":{"name":"bead"},"executable":null}"#;
+        assert!(bead_executable_from_build_output(output).is_err());
+    }
 
     #[test]
     #[serial]

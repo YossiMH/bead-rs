@@ -28,13 +28,8 @@ impl TestWorkspace {
         // TODO: Audit that the environment access only happens in single-threaded code.
         unsafe { env::set_var("HOME", &workspace_path) };
 
-        // Get the path to the locally built bead binary
-        let current_exe = std::env::current_exe().expect("Failed to get current exe");
-        let bead_path = current_exe
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("bead"))
-            .expect("Failed to determine bead path");
+        // Cargo supplies the built executable path, including the platform suffix.
+        let bead_path = PathBuf::from(env!("CARGO_BIN_EXE_bead"));
 
         // Verify the bead binary exists
         assert!(

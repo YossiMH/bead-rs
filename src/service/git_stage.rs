@@ -193,7 +193,7 @@ fn stage_plan(
             checkpoint_rel
                 .join(candidate)
                 .to_string_lossy()
-                .into_owned(),
+                .replace(std::path::MAIN_SEPARATOR, "/"),
         );
     }
 
@@ -204,7 +204,7 @@ fn stage_plan(
             checkpoint_rel
                 .join(candidate)
                 .to_string_lossy()
-                .into_owned()
+                .replace(std::path::MAIN_SEPARATOR, "/")
         })
         .collect();
 

@@ -88,22 +88,8 @@ fn build_variant(features: &[String]) -> anyhow::Result<PathBuf> {
 
     eprintln!("Building binary variant: {}", variant_name);
 
-    let mut cargo = Command::new("cargo");
-    cargo.args(["build", "--bin", "bead"]);
-
-    for feature in features {
-        cargo.args(["--features", feature]);
-    }
-
-    let output = cargo.output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Failed to build variant {}: {}", variant_name, stderr);
-    }
-
-    // Path to the debug binary
-    let binary_path = PathBuf::from("./target/debug/bead");
+    let features = features.iter().map(String::as_str).collect::<Vec<_>>();
+    let binary_path = build_binary_variant(&features)?;
 
     if !binary_path.exists() {
         anyhow::bail!("Binary not found at {:?}", binary_path);

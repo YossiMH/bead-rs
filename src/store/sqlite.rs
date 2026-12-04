@@ -646,7 +646,10 @@ mod tests {
         let result = store.init_workspace("test").unwrap();
 
         assert_eq!(result.prefix, "test");
-        assert_eq!(result.root, root.canonicalize().unwrap());
+        assert_eq!(
+            result.root.canonicalize().unwrap(),
+            root.canonicalize().unwrap()
+        );
         assert!(!result.uuid.is_empty());
 
         // Check that .beads directory was created
