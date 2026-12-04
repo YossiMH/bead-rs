@@ -2247,6 +2247,14 @@ fn cmd_close(opts: cli::CloseOptions) -> Result<()> {
 }
 
 fn cmd_reopen(opts: cli::ReopenOptions) -> Result<()> {
+    if let Some(reason) = opts.override_claim.as_deref() {
+        if reason.trim().is_empty() {
+            return Err(Error::validation(
+                "--override-claim requires a non-empty recovery reason",
+            ));
+        }
+    }
+
     // Discover workspace
     let config = store::WorkspaceConfig::discover()?
         .ok_or_else(|| Error::workspace("No workspace found. Run `bead init` first."))?;
@@ -2267,7 +2275,13 @@ fn cmd_reopen(opts: cli::ReopenOptions) -> Result<()> {
     }
 
     // Reopen the issue
-    let id = service::reopen_issue(&conn, &opts.id, opts.if_revision, opts.fencing_token)?;
+    let id = service::reopen_issue_with_override(
+        &conn,
+        &opts.id,
+        opts.if_revision,
+        opts.fencing_token,
+        opts.override_claim.as_deref(),
+    )?;
 
     // Print the ID on success
     println!("{}", id);

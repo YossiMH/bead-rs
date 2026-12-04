@@ -1586,11 +1586,20 @@ EXAMPLES:
   bead reopen bead-123abc456789def     # Reopen closed issue
   bead reopen ID                        # Reopen by issue ID
   bead reopen ID --if-revision 5        # With revision guard
+  bead reopen ID --override-claim \"recover after worker departure\"
 
 SEMANTICS:
   - closed → open (semantic reopen)
   - open → no-op, idempotent
   - in_progress/deferred → conflict (exit 4)
+
+CLAIM RECOVERY:
+  By default, reopen enforces the retained assignee's lease and fencing
+  credential. Use --override-claim REASON only for deliberate recovery from
+  a stale claim. REASON must be non-empty after trimming whitespace. The
+  mutation records a claim_override audit event with actor \"operator\", the
+  claim epoch, and the recovery reason. Omitting the flag preserves the
+  normal lease and fencing checks.
 
 EFFECTS:
   - Sets base_status to open
@@ -1606,6 +1615,8 @@ REVISION GUARDS:
   If the issue's current revision doesn't match N, the reopen fails with
   exit code 4 and a conflict message. This prevents silent lost updates
   when multiple agents or humans modify the same issue concurrently.
+  --override-claim does not bypass this revision guard or the lifecycle
+  status rules above.
 
 IDEMPOTENCY:
   Repeating reopen on an open issue succeeds without changing timestamps
@@ -1630,6 +1641,10 @@ pub struct ReopenOptions {
     /// Fencing token for lease validation (advanced usage)
     #[arg(long)]
     pub fencing_token: Option<i64>,
+
+    /// Allow an audited recovery from a stale claim; the reason must be non-empty
+    #[arg(long, value_name = "REASON")]
+    pub override_claim: Option<String>,
 
     /// Dry run: show what would happen without making changes
     #[arg(long)]
